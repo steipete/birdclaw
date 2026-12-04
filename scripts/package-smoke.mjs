@@ -15,6 +15,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { smokeWithoutBird } from "./birdless-smoke.mjs";
+import { smokeDiscussResume } from "./discuss-resume-smoke.mjs";
 import { smokeNativeDms } from "./native-dm-smoke.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -381,9 +382,14 @@ async function smokeRuntime({
 				{ cwd: installDir, env },
 			),
 	});
+	const discussResume = await smokeDiscussResume({
+		directory: path.join(tempRoot, `discuss-resume-${runtime.name}`),
+		runCli: (args, env) => runRuntime(runtime, args, { cwd: installDir, env }),
+	});
 
 	return {
 		name: runtime.name,
+		discussResume,
 		executable: runtime.executable,
 		entry: runtime.prefix.at(-1),
 		versionMs: Math.round(versionMs),
