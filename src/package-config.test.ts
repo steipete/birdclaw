@@ -68,6 +68,7 @@ describe("package configuration", () => {
 			"@hono/node-server": "2.1.6",
 			hono: "4.13.16",
 			nanoid: "6.0.2",
+			"postcss-selector-parser": "6.1.5",
 		});
 		expect(packageJson.trustedDependencies).toEqual([
 			"esbuild",
