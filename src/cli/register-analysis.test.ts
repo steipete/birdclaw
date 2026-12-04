@@ -69,6 +69,8 @@ describe("pass13 real analysis command parsing", () => {
 		["discuss", "topic", "--source", "bad"],
 		["discuss", "topic", "--mode", "bad"],
 		["discuss", "topic", "--limit", "0"],
+		["discuss", "topic", "--mode", "bird", "--pagination-token", "next"],
+		["discuss", "topic", "--mode", "xurl", "--pagination-token", "  "],
 		["profile-analyze", "@bad!handle"],
 		["profile-analyze", "   "],
 		["profile-analyze", "abcdefghijklmnop"],
@@ -140,5 +142,20 @@ describe("pass13 real analysis command parsing", () => {
 				0,
 			),
 		).toBe(1);
+	});
+	it("passes a trimmed xurl pagination token to discuss", async () => {
+		const { run } = cli();
+		await run([
+			"discuss",
+			"topic",
+			"--mode",
+			"xurl",
+			"--pagination-token",
+			" resume-here ",
+		]);
+		expect(mocks.discuss).toHaveBeenCalledWith(
+			expect.objectContaining({ mode: "xurl", paginationToken: "resume-here" }),
+			expect.anything(),
+		);
 	});
 });

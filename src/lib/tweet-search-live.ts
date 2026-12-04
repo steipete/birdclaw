@@ -24,6 +24,7 @@ export interface SyncTweetSearchOptions {
 	mode?: TweetSearchMode;
 	limit?: number;
 	maxPages?: number;
+	paginationToken?: string;
 	since?: string;
 	until?: string;
 	refresh?: boolean;
@@ -68,6 +69,21 @@ function normalizeMaxPages(maxPages: number | undefined) {
 		throw new Error("--max-pages must be at least 1");
 	}
 	return maxPages;
+}
+
+function normalizePaginationToken(
+	paginationToken: string | undefined,
+	mode: TweetSearchMode,
+) {
+	if (paginationToken === undefined) return undefined;
+	if (mode !== "xurl") {
+		throw new Error("--pagination-token requires --mode xurl");
+	}
+	const token = paginationToken.trim();
+	if (!token) {
+		throw new Error("--pagination-token must not be empty");
+	}
+	return token;
 }
 
 function normalizeTime(value: string | undefined, optionName: string) {
@@ -135,6 +151,7 @@ function cacheKey({
 	mode,
 	limit,
 	maxPages,
+	paginationToken,
 	since,
 	until,
 }: {
@@ -143,10 +160,11 @@ function cacheKey({
 	mode: Exclude<TweetSearchMode, "auto" | "local">;
 	limit: number;
 	maxPages: number;
+	paginationToken?: string;
 	since?: string;
 	until?: string;
 }) {
-	return `tweet-search:${mode}:${accountId}:${encodeURIComponent(query)}:${String(limit)}:${String(maxPages)}:${since ?? "no-since"}:${until ?? "no-until"}`;
+	return `tweet-search:${mode}:${accountId}:${encodeURIComponent(query)}:${String(limit)}:${String(maxPages)}:${since ?? "no-since"}:${until ?? "no-until"}${paginationToken === undefined ? "" : `:cursor:${JSON.stringify(paginationToken)}`}`;
 }
 
 function fetchBirdSearchEffect({
@@ -170,6 +188,7 @@ function fetchXurlSearchEffect({
 	query,
 	limit,
 	maxPages,
+	paginationToken,
 	timeoutMs,
 	since,
 	until,
@@ -178,6 +197,7 @@ function fetchXurlSearchEffect({
 	query: string;
 	limit: number;
 	maxPages: number;
+	paginationToken?: string;
 	timeoutMs?: number;
 	since?: string;
 	until?: string;
@@ -186,6 +206,7 @@ function fetchXurlSearchEffect({
 		let savedPages = 0;
 		const savedTweetIds = new Set<string>();
 		const result = yield* runSyncPlanEffect({
+			initialCursor: paginationToken,
 			fetchPage: ({ cursor, fetched }) => {
 				const remaining = Math.max(1, limit - fetched);
 				return searchRecentTweetsEffect(query, {
@@ -199,7 +220,7 @@ function fetchXurlSearchEffect({
 						savedPages === 0
 							? error
 							: new Error(
-									`Xurl search stopped after saving ${savedPages} page(s) and ${savedTweetIds.size} unique tweet(s) locally. ${error.message}`,
+									`Xurl search stopped after saving ${savedPages} page(s) and ${savedTweetIds.size} unique tweet(s) locally. Resume with --mode xurl --pagination-token ${cursor}. ${error.message}`,
 									{ cause: error },
 								),
 					),
@@ -245,6 +266,7 @@ function runModeEffect(
 		username: string;
 		limit: number;
 		maxPages: number;
+		paginationToken?: string;
 		since?: string;
 		until?: string;
 		refresh: boolean;
@@ -350,6 +372,7 @@ export function syncTweetSearchEffect({
 	mode = "auto",
 	limit,
 	maxPages,
+	paginationToken,
 	since,
 	until,
 	refresh = false,
@@ -361,14 +384,19 @@ export function syncTweetSearchEffect({
 		if (!normalizedQuery) {
 			return yield* Effect.fail(new Error("Search query is required"));
 		}
-		const { normalizedLimit, normalizedMaxPages } = yield* trySync(() => {
-			if (!["auto", "bird", "xurl", "local"].includes(mode))
-				throw new Error("--mode must be auto, bird, xurl, or local");
-			return {
-				normalizedLimit: normalizeLimit(limit),
-				normalizedMaxPages: normalizeMaxPages(maxPages),
-			};
-		});
+		const { normalizedLimit, normalizedMaxPages, normalizedPaginationToken } =
+			yield* trySync(() => {
+				if (!["auto", "bird", "xurl", "local"].includes(mode))
+					throw new Error("--mode must be auto, bird, xurl, or local");
+				return {
+					normalizedLimit: normalizeLimit(limit),
+					normalizedMaxPages: normalizeMaxPages(maxPages),
+					normalizedPaginationToken: normalizePaginationToken(
+						paginationToken,
+						mode,
+					),
+				};
+			});
 		const normalizedSince = yield* trySync(() =>
 			normalizeTime(since, "--since"),
 		);
@@ -407,6 +435,7 @@ export function syncTweetSearchEffect({
 			username: resolvedAccount.username,
 			limit: normalizedLimit,
 			maxPages: normalizedMaxPages,
+			paginationToken: normalizedPaginationToken,
 			since: normalizedSince,
 			until: normalizedUntil,
 			refresh,

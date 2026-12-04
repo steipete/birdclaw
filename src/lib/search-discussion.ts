@@ -51,6 +51,7 @@ export interface SearchDiscussionOptions {
 	mode?: TweetSearchMode;
 	limit?: number;
 	maxPages?: number;
+	paginationToken?: string;
 	refresh?: boolean;
 	model?: string;
 	reasoningEffort?: "minimal" | "low" | "medium" | "high";
@@ -579,6 +580,7 @@ export function streamSearchDiscussionEffect(
 						mode,
 						limit: options.limit ?? DEFAULT_LIMIT,
 						maxPages: options.maxPages ?? DEFAULT_MAX_PAGES,
+						paginationToken: options.paginationToken,
 						since: options.since,
 						until: options.until,
 						refresh: options.refresh,

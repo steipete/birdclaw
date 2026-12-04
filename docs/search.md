@@ -146,6 +146,13 @@ priority service tier, and a local context cache. DMs are excluded unless
 `--include-dms` is set. Use `--mode local` to discuss only previously stored
 matches.
 
+Xurl search saves each page before requesting the next. When a later request
+fails, for example because X API credits ran out, the error names the pagination
+token of the failed page. Rerun the same query and time bounds with
+`--mode xurl --pagination-token <token>` to continue from that page instead of
+paying for earlier pages again, then use `--mode local` to discuss every
+retained match.
+
 ## Snippets
 
 FTS5 snippets are returned with `<mark>` boundaries pre-rendered for the web UI. The CLI prints them as plain text in human mode and as `snippet`/`snippetHtml` fields in `--json` mode.

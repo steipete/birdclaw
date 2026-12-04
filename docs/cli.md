@@ -530,11 +530,17 @@ out unless explicitly requested.
 Xurl search stores each successful page before requesting the next. If a later
 request fails, earlier pages remain locally searchable, but the command still
 fails without caching a complete search or producing a partial AI summary.
-The error reports how many pages and unique tweets were saved in this run,
-followed by the transport error (for example, exhausted X API credits).
+The error reports how many pages and unique tweets were saved in this run and
+the pagination token of the failed request, followed by the transport error
+(for example, exhausted X API credits).
 These counts describe local retention, not billable resources or newly inserted
 tweets. Search the retained data with `search tweets <query> --resource search`; rerunning a live discussion
-starts a new sweep and may bill for the same results again.
+without a token starts a new sweep and may bill for the same results again.
+To continue instead, rerun the same query and `--since`/`--until` bounds with
+`--mode xurl --pagination-token <token>`; the first request starts at that
+opaque X cursor, and `--limit` and `--max-pages` apply to the resumed run.
+A resumed discussion covers only the tweets fetched by that run; use
+`--mode local` afterwards to discuss every retained match.
 Use `--limit` and `--max-pages` to bound paid API reads; neither is a dollar budget.
 
 Flags:
@@ -551,6 +557,7 @@ Flags:
 - `--model <model>`
 - `--limit <n>`
 - `--max-pages <n>`
+- `--pagination-token <token>` (`xurl` mode only)
 
 Examples:
 
@@ -558,6 +565,8 @@ Examples:
 birdclaw discuss "local-first" --mode bird
 birdclaw discuss "sync engine" --question "what changed over time?"
 birdclaw discuss "prototype" --include-dms --limit 500 --max-pages 5 --json
+birdclaw discuss "prototype" --mode xurl --max-pages 5 --pagination-token "$NEXT_TOKEN"
+birdclaw discuss "prototype" --mode local
 ```
 
 ### `whois <query>`
