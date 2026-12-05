@@ -1,12 +1,15 @@
 # CHANGELOG
 
-## 0.17.2 - Unreleased
+## 0.18.1 - Unreleased
 
-- Patch vulnerable transitive HTTP, serialization, process-spawning, and CSS dependencies; refresh compatible runtime and build packages and restore Vitest updates with 5.1.2's Bun worker fix. Preserve the exact Bun canary, Node floor, jsdom pin, and existing security overrides.
+## 0.18.0 - 2026-12-05
 
-- Refresh compatible query, map, icon, Effect 3, TanStack Start, formatter, and lint dependencies; pin Vitest and coverage to 5.1.0 because 5.1.1 cannot start workers under the required Bun canary. Preserve the Node floor and security overrides.
-- Skip invalid `includes.tweets` entries during `import x-json` with warnings and `skippedIncludes` instead of rejecting the whole document; primary `data` tweets keep strict validation and `skipped` still counts idempotent primary rows only. Thanks @TheAngryPit (#270).
+**Highlights:** Resume interrupted Xurl discussion searches, keep valid tweets when imported includes are malformed, and patch vulnerable dependencies.
+
 - Resume interrupted Xurl `discuss` searches with `--pagination-token`: mid-sweep failures now report the failed page's token, and resumed runs start from that X cursor without reusing the head-page cache. Thanks @officialasishkumar (#272, #138).
+- Skip invalid `includes.tweets` entries during `import x-json` with warnings and `skippedIncludes` instead of rejecting the whole document; primary `data` tweets keep strict validation and `skipped` still counts idempotent primary rows only. Thanks @TheAngryPit (#270).
+- Patch vulnerable transitive HTTP, serialization, process-spawning, and CSS dependencies; refresh compatible runtime and build packages and restore Vitest updates with 5.1.2's Bun worker fix. Preserve the exact Bun canary, Node floor, jsdom pin, and existing security overrides.
+- Refresh compatible query, map, icon, Effect 3, TanStack Start, formatter, and lint dependencies; pin Vitest and coverage to 5.1.0 because 5.1.1 cannot start workers under the required Bun canary. Preserve the Node floor and security overrides.
 
 ## 0.17.1 - 2026-11-15
 
