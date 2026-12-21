@@ -1,3 +1,4 @@
+import { asRecord } from "#/lib/json-codec";
 import { getPreferredTransport } from "./config";
 import { resolvePlaceholderProfilesEffect } from "./profile-resolver";
 import { Effect } from "effect";
@@ -35,12 +36,6 @@ export type HydrateProfilesResult = {
 	hydratedAccount: boolean;
 	reason?: string;
 };
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-	return value && typeof value === "object" && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: null;
-}
 
 function toInt(value: unknown) {
 	const parsed = Number(value);

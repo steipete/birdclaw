@@ -252,6 +252,16 @@ export function sensitiveRequestErrorResponse(request: Request) {
 	return null;
 }
 
+export function parseBoolean(value: string | null) {
+	return value === "true" || value === "1" || value === "yes";
+}
+
+export function parseOptionalNumber(value: string | null) {
+	if (!value) return undefined;
+	const parsed = Number(value);
+	return Number.isFinite(parsed) ? parsed : undefined;
+}
+
 export function parseBoundedInteger(
 	value: number | string | null | undefined,
 	{

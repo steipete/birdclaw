@@ -28,8 +28,6 @@ export type WebSyncBackup = Effect.Effect.Success<
 	ReturnType<typeof maybeAutoSyncBackupEffect>
 >;
 
-export type WebSyncJobStatus = "running" | "succeeded" | "failed";
-
 export type WebSyncJobSnapshot = z.infer<typeof contracts.webSyncJobSchema>;
 
 export type WebSyncDmInbox = "all" | "accepted" | "requests";
@@ -246,7 +244,7 @@ function syncSavedCollection(
 	});
 }
 
-export function performWebSyncEffect(
+function performWebSyncEffect(
 	kind: WebSyncKind,
 	accountId?: string,
 	options: WebSyncOptions = {},

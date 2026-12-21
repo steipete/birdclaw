@@ -5,6 +5,7 @@ import { searchDiscussionStreamEventSchema } from "#/lib/client-stream-contracts
 import { requestBackupAutoUpdate } from "#/lib/backup";
 import {
 	parseBoundedInteger,
+	parseBoolean,
 	runRouteEffect,
 	sensitiveRequestErrorResponse,
 } from "#/lib/http-effect";
@@ -19,10 +20,6 @@ import type { TweetSearchMode } from "#/lib/tweet-search-live";
 
 const MAX_DISCUSSION_SEARCH_LIMIT = 20_000;
 const MAX_DISCUSSION_SEARCH_PAGES = 200;
-
-function parseBoolean(value: string | null) {
-	return value === "true" || value === "1" || value === "yes";
-}
 
 function parseSource(value: string | null): SearchDiscussionSource {
 	if (

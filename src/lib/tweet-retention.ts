@@ -1,16 +1,9 @@
+import { asRecord } from "#/lib/json-codec";
 import type { Database } from "./sqlite";
 
 export const ARCHIVE_DELETION_SOURCE = "twitter_archive";
 export const ARCHIVE_DELETION_REASON = "explicit_deleted_tweet_record";
 export const PARENT_DELETION_REASON = "parent_tweet_deleted";
-
-type JsonRecord = Record<string, unknown>;
-
-function asRecord(value: unknown): JsonRecord | null {
-	return value && typeof value === "object" && !Array.isArray(value)
-		? (value as JsonRecord)
-		: null;
-}
 
 function stringArray(value: unknown) {
 	return Array.isArray(value)

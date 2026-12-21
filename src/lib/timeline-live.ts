@@ -13,6 +13,7 @@ import {
 	resolveLiveSyncAccount,
 	runCachedLiveSyncEffect,
 	type LiveSyncMode,
+	type LiveSyncProgress,
 } from "./live-sync-engine";
 import { runSyncPlanEffect } from "./sync-plan";
 import type { XurlMentionsResponse } from "./types";
@@ -24,15 +25,6 @@ const DEFAULT_TIMELINE_CACHE_TTL_MS = 2 * 60_000;
 const MAX_XURL_TIMELINE_PAGE_SIZE = 100;
 
 export type HomeTimelineMode = LiveSyncMode;
-export interface HomeTimelineProgress {
-	source: "bird" | "xurl" | "cache";
-	fetched: number;
-	total?: number;
-	page?: number;
-	maxPages?: number;
-	pageSize?: number;
-	done: boolean;
-}
 export interface SyncHomeTimelineOptions {
 	account?: string;
 	mode?: HomeTimelineMode;
@@ -43,7 +35,7 @@ export interface SyncHomeTimelineOptions {
 	refresh?: boolean;
 	cacheTtlMs?: number;
 	timeoutMs?: number;
-	onProgress?: (progress: HomeTimelineProgress) => void;
+	onProgress?: (progress: LiveSyncProgress) => void;
 }
 
 function parseStartTime(value: string | undefined) {

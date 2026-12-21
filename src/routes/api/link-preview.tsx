@@ -1,3 +1,4 @@
+import { safeHttpUrl } from "#/lib/url-safety";
 import { createFileRoute } from "@tanstack/react-router";
 import { Effect } from "effect";
 import { linkPreviewResponseSchema } from "#/lib/api-contracts";
@@ -8,19 +9,6 @@ import {
 } from "#/lib/http-effect";
 import { getOrFetchLinkPreviewEffect } from "#/lib/link-preview-metadata";
 import { readPreviewImageEffect } from "#/lib/preview-image-cache";
-
-function parseUrl(value: string | null) {
-	if (!value) return null;
-	try {
-		const parsed = new URL(value);
-		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-			return null;
-		}
-		return parsed.toString();
-	} catch {
-		return null;
-	}
-}
 
 export const Route = createFileRoute("/api/link-preview")({
 	server: {
@@ -33,7 +21,7 @@ export const Route = createFileRoute("/api/link-preview")({
 
 						const url = new URL(request.url);
 						if (url.searchParams.has("imageUrl")) {
-							const imageUrl = parseUrl(url.searchParams.get("imageUrl"));
+							const imageUrl = safeHttpUrl(url.searchParams.get("imageUrl"));
 							if (!imageUrl)
 								return jsonResponse(
 									{ ok: false, message: "Invalid image URL" },
@@ -55,7 +43,7 @@ export const Route = createFileRoute("/api/link-preview")({
 								},
 							});
 						}
-						const previewUrl = parseUrl(url.searchParams.get("url"));
+						const previewUrl = safeHttpUrl(url.searchParams.get("url"));
 						if (!previewUrl) {
 							return jsonResponse(
 								{ ok: false, message: "Missing url" },

@@ -134,8 +134,6 @@ export interface LinkInsightQuery {
 	now?: Date;
 }
 
-export type DmSearchMatchItem = z.infer<typeof contracts.dmSearchMatchSchema>;
-
 export type DmConversationItem = z.infer<typeof contracts.dmConversationSchema>;
 
 export interface TimelineQuery {

@@ -1,3 +1,4 @@
+import { asRecord } from "#/lib/json-codec";
 /**
  * Respectful media caching for tweet records already present in birdclaw.
  *
@@ -173,14 +174,8 @@ function imageCandidate(
 	};
 }
 
-function record(value: unknown) {
-	return value && typeof value === "object" && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: null;
-}
-
 function variantUrl(value: unknown) {
-	const item = record(value);
+	const item = asRecord(value);
 	if (!item) return null;
 	const contentType = String(item.content_type ?? item.contentType ?? "");
 	if (contentType !== "video/mp4" || typeof item.url !== "string") return null;
@@ -206,9 +201,8 @@ function videoCandidate(
 	if (!kind) return null;
 	const variants = Array.isArray(item.variants)
 		? item.variants
-		: Array.isArray(record(item.video_info)?.variants)
-			? (record(item.video_info)?.variants as unknown[])
-			: [];
+		: asRecord(item.video_info)?.variants;
+	if (!Array.isArray(variants)) return null;
 	const best = variants
 		.map(variantUrl)
 		.filter(
@@ -306,7 +300,7 @@ function rowCandidates(row: Row, dir: string, includeVideo: boolean) {
 
 	const candidates: Candidate[] = [];
 	for (const value of items) {
-		const item = record(value);
+		const item = asRecord(value);
 		if (!item) continue;
 		if (typeof item.url === "string") {
 			const image = imageCandidate(item.url, dir, row.id);

@@ -6,6 +6,7 @@ import { runEffectPromise, trySync } from "./effect-runtime";
 import { getAccountHandle, getDefaultAccountId } from "./moderation-target";
 import {
 	createModerationActions,
+	type ModerationListOptions,
 	listModerationState,
 	pruneRemoteModerationRows,
 	recordRemoteModerationRow,
@@ -19,46 +20,20 @@ import {
 	lookupAuthenticatedUserFreshEffect,
 } from "./xurl";
 
-const blockActions = createModerationActions("block");
-
-export function addBlock(...args: Parameters<typeof blockActions.add>) {
-	return blockActions.add(...args);
-}
-
-export function addBlockEffect(
-	...args: Parameters<typeof blockActions.addEffect>
-) {
-	return blockActions.addEffect(...args);
-}
-
-export function recordBlock(...args: Parameters<typeof blockActions.record>) {
-	return blockActions.record(...args);
-}
-
-export function removeBlock(...args: Parameters<typeof blockActions.remove>) {
-	return blockActions.remove(...args);
-}
-
-export function removeBlockEffect(
-	...args: Parameters<typeof blockActions.removeEffect>
-) {
-	return blockActions.removeEffect(...args);
-}
+export const {
+	add: addBlock,
+	addEffect: addBlockEffect,
+	record: recordBlock,
+	remove: removeBlock,
+	removeEffect: removeBlockEffect,
+} = createModerationActions("block");
 
 function remoteBlockSyncDisabled() {
 	return process.env.BIRDCLAW_DISABLE_LIVE_WRITES === "1";
 }
 
-export function listBlocks({
-	account,
-	search,
-	limit = 50,
-}: {
-	account?: string;
-	search?: string;
-	limit?: number;
-} = {}): BlockItem[] {
-	return listModerationState("block", { account, search, limit });
+export function listBlocks(options?: ModerationListOptions): BlockItem[] {
+	return listModerationState("block", options);
 }
 
 export function searchBlockCandidates({

@@ -4,17 +4,12 @@ import { Effect } from "effect";
 import { inboxResponseSchema } from "#/lib/api-contracts";
 import { requestBackupAutoUpdate } from "#/lib/backup";
 import {
+	parseOptionalNumber,
 	runRouteEffect,
 	sensitiveRequestErrorResponse,
 } from "#/lib/http-effect";
 import { listInboxItems } from "#/lib/inbox";
 import type { InboxKind, InboxQuery } from "#/lib/types";
-
-function parseNumber(value: string | null) {
-	if (!value) return undefined;
-	const parsed = Number(value);
-	return Number.isFinite(parsed) ? parsed : undefined;
-}
 
 export const Route = createFileRoute("/api/inbox")({
 	server: {
@@ -31,9 +26,9 @@ export const Route = createFileRoute("/api/inbox")({
 						const query = {
 							kind: kind === "mentions" || kind === "dms" ? kind : "mixed",
 							account: url.searchParams.get("account") ?? undefined,
-							minScore: parseNumber(url.searchParams.get("minScore")),
+							minScore: parseOptionalNumber(url.searchParams.get("minScore")),
 							hideLowSignal: url.searchParams.get("hideLowSignal") === "1",
-							limit: parseNumber(url.searchParams.get("limit")) ?? 20,
+							limit: parseOptionalNumber(url.searchParams.get("limit")) ?? 20,
 						} satisfies InboxQuery;
 						return cachedJsonResponse(["inbox", query], () =>
 							inboxResponseSchema.parse(listInboxItems(query)),
