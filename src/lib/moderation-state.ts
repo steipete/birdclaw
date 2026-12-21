@@ -436,7 +436,7 @@ export function resolveModerationTargetEffect({
 	});
 }
 
-export function addModerationEffect<K extends ModerationKind>(
+function addModerationEffect<K extends ModerationKind>(
 	kind: K,
 	accountId: string,
 	query: string,
@@ -494,7 +494,7 @@ export function addModerationEffect<K extends ModerationKind>(
 	});
 }
 
-export function addModeration<K extends ModerationKind>(
+function addModeration<K extends ModerationKind>(
 	kind: K,
 	accountId: string,
 	query: string,
@@ -503,7 +503,7 @@ export function addModeration<K extends ModerationKind>(
 	return runEffectPromise(addModerationEffect(kind, accountId, query, options));
 }
 
-export function recordModerationEffect<K extends ModerationKind>(
+function recordModerationEffect<K extends ModerationKind>(
 	kind: K,
 	accountId: string,
 	query: string,
@@ -548,7 +548,7 @@ export function recordModeration<K extends ModerationKind>(
 	return runEffectPromise(recordModerationEffect(kind, accountId, query));
 }
 
-export function removeModerationEffect<K extends ModerationKind>(
+function removeModerationEffect<K extends ModerationKind>(
 	kind: K,
 	accountId: string,
 	query: string,
@@ -603,7 +603,7 @@ export function removeModerationEffect<K extends ModerationKind>(
 	});
 }
 
-export function removeModeration<K extends ModerationKind>(
+function removeModeration<K extends ModerationKind>(
 	kind: K,
 	accountId: string,
 	query: string,
@@ -626,8 +626,6 @@ export function createModerationActions<K extends ModerationKind>(kind: K) {
 			query: string,
 			options: ModerationActionOptions = {},
 		) => addModeration(kind, accountId, query, options),
-		recordEffect: (accountId: string, query: string) =>
-			recordModerationEffect(kind, accountId, query),
 		record: (accountId: string, query: string) =>
 			recordModeration(kind, accountId, query),
 		removeEffect: (

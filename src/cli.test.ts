@@ -950,6 +950,34 @@ describe("cli", () => {
 	);
 
 	it.each(["install-account-launchd", "install-bookmarks-launchd"])(
+		"rejects an unknown job mode before writing a plist in %s",
+		async (command) => {
+			const error = vi.spyOn(console, "error").mockImplementation(() => {});
+			try {
+				const { runCliMain } = await loadCli();
+				await runCliMain([
+					"node",
+					"birdclaw",
+					"--json",
+					"jobs",
+					command,
+					"--mode",
+					"typo",
+				]);
+				expect(installAccountSyncLaunchAgentMock).not.toHaveBeenCalled();
+				expect(installBookmarkSyncLaunchAgentMock).not.toHaveBeenCalled();
+				expect(error).toHaveBeenCalledWith(
+					JSON.stringify({ error: "--mode must be auto, bird, or xurl" }),
+				);
+				expect(process.exitCode).toBe(1);
+			} finally {
+				error.mockRestore();
+				process.exitCode = 0;
+			}
+		},
+	);
+
+	it.each(["install-account-launchd", "install-bookmarks-launchd"])(
 		"preserves positive job limits and zero cache TTL in %s",
 		async (command) => {
 			const { runCli } = await loadCli();

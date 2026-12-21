@@ -1,3 +1,4 @@
+import { asRecord } from "../json-codec";
 import { Effect } from "effect";
 import type {
 	ArchiveImportPlan,
@@ -7,7 +8,6 @@ import type {
 import type { Database } from "../sqlite";
 import {
 	asArray,
-	asRecord,
 	compareIsoTimestamp,
 	inferProfileFromDirectory,
 	parseTwitterDate,

@@ -55,6 +55,18 @@ describe("api link insights route", () => {
 		expect(response.status).toBe(200);
 	});
 
+	it("passes the selected link account through to the archive", async () => {
+		for (const account of ["acct_demo", "acct_second", "all"]) {
+			const request = new Request(
+				"http://localhost/api/link-insights?source=dm&account=" + account,
+			);
+			await GET({ request });
+			expect(getLinkInsightsMock).toHaveBeenLastCalledWith(
+				expect.objectContaining({ account, source: "dm" }),
+			);
+		}
+	});
+
 	it("defaults invalid filters", async () => {
 		await GET({
 			request: new Request(

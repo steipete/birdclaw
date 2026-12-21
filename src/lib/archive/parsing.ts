@@ -1,3 +1,4 @@
+import { asRecord } from "#/lib/json-codec";
 import { safeHttpUrl } from "../url-safety";
 import type {
 	ArchiveAccountPayload,
@@ -17,12 +18,6 @@ export function parseTwitterDate(value: unknown) {
 
 export function compareIsoTimestamp(left: string, right: string) {
 	return left < right ? -1 : left > right ? 1 : 0;
-}
-
-export function asRecord(value: unknown): Record<string, unknown> | null {
-	return value && typeof value === "object" && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: null;
 }
 
 export function asArray<T>(value: unknown): T[] {

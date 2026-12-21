@@ -1,3 +1,4 @@
+import { asRecord } from "../json-codec";
 import { randomUUID } from "node:crypto";
 import { Effect } from "effect";
 import type { ArchiveImportPlan } from "../archive-import-plan";
@@ -8,7 +9,6 @@ import {
 } from "../tweet-retention";
 import {
 	asArray,
-	asRecord,
 	extractTweetEntities,
 	extractTweetMedia,
 	getTweetMediaCount,

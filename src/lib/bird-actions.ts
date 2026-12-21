@@ -1,3 +1,4 @@
+import { formatExecError, stripAnsi } from "./subprocess";
 import { Effect } from "effect";
 import {
 	BirdCommandExecutionError,
@@ -15,38 +16,6 @@ function e2eFakeLiveWritesEnabled() {
 		process.env.BIRDCLAW_E2E === "1" &&
 		process.env.BIRDCLAW_E2E_FAKE_LIVE_WRITES === "1"
 	);
-}
-
-function stripAnsi(value: string) {
-	// ANSI escape parsing needs a constructor to avoid literal control characters.
-	return value.replace(new RegExp("\\u001b\\[[0-9;]*m", "g"), "");
-}
-
-function formatExecError(error: unknown, fallback: string) {
-	if (!(error instanceof Error)) {
-		return fallback;
-	}
-	if (error instanceof BirdCommandExecutionError && error.useFallbackMessage) {
-		return fallback;
-	}
-
-	const parts = [error.message];
-	if (
-		"stdout" in error &&
-		typeof error.stdout === "string" &&
-		error.stdout.trim().length > 0
-	) {
-		parts.push(stripAnsi(error.stdout).trim());
-	}
-	if (
-		"stderr" in error &&
-		typeof error.stderr === "string" &&
-		error.stderr.trim().length > 0
-	) {
-		parts.push(stripAnsi(error.stderr).trim());
-	}
-
-	return parts.join("\n");
 }
 
 function normalizeOutput(stdout?: string, stderr?: string) {
@@ -193,7 +162,11 @@ function runVerifiedBirdMutationEffect({
 			Effect.catchAll((error) =>
 				Effect.succeed({
 					ok: false as const,
-					output: formatExecError(error, `bird ${action} failed`),
+					output:
+						error instanceof BirdCommandExecutionError &&
+						error.useFallbackMessage
+							? `bird ${action} failed`
+							: formatExecError(error, `bird ${action} failed`),
 				}),
 			),
 		);

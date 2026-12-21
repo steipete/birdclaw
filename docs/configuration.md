@@ -161,13 +161,15 @@ See [Backup](backup.md). When `autoSync` is enabled, read commands pull + merge 
 
 ## Multi-account
 
-birdclaw was built around multiple accounts in a single shared database from day one. Pass `--account <username>` (or a stored account ID) on commands that support account selection, including moderation, profile hydration, profile reply inspection, mentions, DMs, live sync, and scheduled jobs.
+Pass `--account <username>` (or a stored account ID) on commands that support account selection, including moderation, profile hydration, profile reply inspection, mentions, DMs, live sync, and scheduled jobs.
 
 ```bash
 birdclaw sync timeline --account steipete --mode xurl
 birdclaw import hydrate-profiles --account @steipete
 birdclaw compose post --account acct_primary "Ship it."
 ```
+
+Link Insights accepts the same selector in the `account` query parameter, for example `/api/link-insights?account=acct_primary&source=dm`. Omit it or use `account=all` to include every account.
 
 For a recurring choice, set `accounts.default` in `config.json`. Explicit flags remain reversible one-command overrides. xurl can select a named OAuth2 account; Bird has one active cookie identity, so Bird-backed operations verify that identity matches the selected Birdclaw account before reading or writing.
 

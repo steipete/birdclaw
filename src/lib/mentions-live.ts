@@ -33,6 +33,7 @@ import {
 	resolveLiveSyncAccount,
 	type LiveSyncAccount,
 	type LiveSyncMode,
+	type LiveSyncProgress,
 } from "./live-sync-engine";
 import { serializeMentionItemsAsXurlCompatible } from "./mentions-export";
 import { listTimelineItems } from "./timeline-read-model";
@@ -52,15 +53,6 @@ const MIN_XURL_MENTIONS_LIMIT = 5;
 const MAX_XURL_MENTIONS_LIMIT = 100;
 type MentionSyncMode = LiveSyncMode;
 type MentionLiveSource = Exclude<LiveSyncMode, "auto">;
-export interface MentionsProgress {
-	source: "bird" | "xurl" | "cache";
-	fetched: number;
-	total?: number;
-	page?: number;
-	maxPages?: number;
-	pageSize?: number;
-	done: boolean;
-}
 export interface SyncMentionsOptions {
 	intent?: MentionSyncIntent;
 	account?: string;
@@ -71,7 +63,7 @@ export interface SyncMentionsOptions {
 	cacheTtlMs?: number;
 	sinceId?: string;
 	startTime?: string;
-	onProgress?: (progress: MentionsProgress) => void;
+	onProgress?: (progress: LiveSyncProgress) => void;
 }
 interface ExportMentionsViaCachedLiveSourceOptions {
 	mode: MentionSyncMode;
@@ -186,7 +178,7 @@ function fetchMentionsViaXurlEffect({
 	sinceId?: string;
 	startPaginationToken?: string;
 	startTime?: string;
-	onProgress?: (progress: MentionsProgress) => void;
+	onProgress?: (progress: LiveSyncProgress) => void;
 }) {
 	return Effect.gen(function* () {
 		yield* trySync(() => assertXurlLimit(limit));

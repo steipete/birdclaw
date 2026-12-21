@@ -1,3 +1,4 @@
+import { parseJsonObject } from "./json-codec";
 import { createHash } from "node:crypto";
 import type { Database } from "./sqlite";
 import { syncIdentitySearchIndexForProfileIds } from "./identity-search-index";
@@ -75,18 +76,6 @@ const PROFILE_MUTABLE_COLUMNS = [
 let observeProfileIdentityCandidateCountForTests:
 	| ((count: number) => void)
 	| undefined;
-
-function parseJsonObject(value: unknown) {
-	if (typeof value !== "string" || value.length === 0) return null;
-	try {
-		const parsed = JSON.parse(value) as unknown;
-		return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-			? (parsed as Record<string, unknown>)
-			: null;
-	} catch {
-		return null;
-	}
-}
 
 export type ProfileRawIdentityEvidence =
 	| { kind: "none" }

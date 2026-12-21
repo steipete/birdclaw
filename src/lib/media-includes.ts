@@ -1,3 +1,4 @@
+import { asRecord } from "#/lib/json-codec";
 import type { TweetMediaItem, XurlMediaItem } from "./types";
 
 interface TweetWithMediaAttachments {
@@ -51,12 +52,6 @@ function videoVariants(
 		);
 }
 
-function record(value: unknown) {
-	return value && typeof value === "object" && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: null;
-}
-
 function parsedMediaUrl(value: unknown) {
 	if (typeof value !== "string" || value.length === 0) return null;
 	try {
@@ -90,7 +85,7 @@ function entityMediaUrl(value: Record<string, unknown>) {
 
 	const images = Array.isArray(value.images) ? value.images : [];
 	for (const image of images) {
-		const item = record(image);
+		const item = asRecord(image);
 		const url = directMediaUrl(item?.url);
 		if (url) return url;
 	}
@@ -103,7 +98,7 @@ function birdEntityMedia(tweet: TweetWithMediaAttachments) {
 	const items: TweetMediaItem[] = [];
 	let count = 0;
 	for (const url of urls) {
-		const item = record(url);
+		const item = asRecord(url);
 		if (!item || typeof item.media_key !== "string") continue;
 		count += 1;
 		const mediaUrl = entityMediaUrl(item);

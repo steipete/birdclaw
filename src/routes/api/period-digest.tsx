@@ -5,6 +5,7 @@ import { requestBackupAutoUpdate } from "#/lib/backup";
 import {
 	jsonResponse,
 	parseBoundedInteger,
+	parseBoolean,
 	runRouteEffect,
 	sensitiveRequestErrorResponse,
 } from "#/lib/http-effect";
@@ -16,10 +17,6 @@ import {
 	type PeriodDigestOptions,
 	type PeriodDigestStreamEvent,
 } from "#/lib/period-digest";
-
-function parseBoolean(value: string | null) {
-	return value === "true" || value === "1" || value === "yes";
-}
 
 function parseOptions(url: URL): PeriodDigestOptions {
 	return {

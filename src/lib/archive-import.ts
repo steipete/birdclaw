@@ -1,3 +1,4 @@
+import { asRecord } from "./json-codec";
 import { Effect } from "effect";
 import { ArchiveImportPlan } from "./archive-import-plan";
 import { getNativeDb } from "./db";
@@ -22,7 +23,6 @@ import {
 } from "./archive/media";
 import {
 	asArray,
-	asRecord,
 	buildAccountPayload,
 	compareIsoTimestamp,
 	extractCollectionTweet,

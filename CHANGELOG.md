@@ -2,6 +2,9 @@
 
 ## 0.18.1 - Unreleased
 
+- Respect the selected account in Link Insights API queries and keep cached responses separate across accounts.
+- Reject invalid job sync modes before starting a refresh or installing a LaunchAgent.
+
 ## 0.18.0 - 2026-12-05
 
 **Highlights:** Resume interrupted Xurl discussion searches, keep valid tweets when imported includes are malformed, and patch vulnerable dependencies.

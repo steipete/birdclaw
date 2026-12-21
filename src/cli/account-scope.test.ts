@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { Command } from "commander";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { registerModerationCommands } from "../cli-moderation";
+import { registerModerationCommands } from "./register-moderation";
 import {
 	addBlock,
 	getBlocksResponse,
@@ -13,7 +13,6 @@ import {
 	removeBlock,
 	syncBlocks,
 } from "../lib/blocks";
-import { importBlocklist } from "../lib/blocklist";
 import { resetBirdclawPathsForTests, writeBirdclawConfig } from "../lib/config";
 import { getNativeDb, resetDatabaseForTests } from "../lib/db";
 import { listInboxItems } from "../lib/inbox";
@@ -108,6 +107,7 @@ describe("account selection at CLI and local action boundaries", () => {
 	beforeEach(() => {
 		home = mkdtempSync(path.join(os.tmpdir(), "birdclaw-account-scope-"));
 		vi.stubEnv("BIRDCLAW_HOME", home);
+		vi.stubEnv("BIRDCLAW_ACTIONS_TRANSPORT", "xurl");
 		vi.stubEnv("BIRDCLAW_CONFIG", path.join(home, "config.json"));
 		vi.stubEnv("BIRDCLAW_TEST_SEED_DEMO_DATA", "1");
 		vi.stubEnv("BIRDCLAW_DISABLE_LIVE_WRITES", "0");
@@ -170,11 +170,7 @@ describe("account selection at CLI and local action boundaries", () => {
 		};
 		registerInboxCommand(context);
 		registerComposeCommands(context);
-		registerModerationCommands({
-			...context,
-			importBlocklist,
-			resolveActionOptions: () => ({ transport: "xurl" }),
-		});
+		registerModerationCommands(context);
 		return { program, print, update, backup };
 	}
 	function seedModeration() {

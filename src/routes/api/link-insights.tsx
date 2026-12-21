@@ -4,6 +4,7 @@ import { Effect } from "effect";
 import { linkInsightResponseSchema } from "#/lib/api-contracts";
 import { requestBackupAutoUpdate } from "#/lib/backup";
 import {
+	parseOptionalNumber,
 	runRouteEffect,
 	sensitiveRequestErrorResponse,
 } from "#/lib/http-effect";
@@ -47,12 +48,6 @@ function parseSort(value: string | null): LinkInsightSort {
 	return "rank";
 }
 
-function parseNumber(value: string | null) {
-	if (!value) return undefined;
-	const parsed = Number(value);
-	return Number.isFinite(parsed) ? parsed : undefined;
-}
-
 export const Route = createFileRoute("/api/link-insights")({
 	server: {
 		handlers: {
@@ -65,14 +60,17 @@ export const Route = createFileRoute("/api/link-insights")({
 						requestBackupAutoUpdate();
 						const url = new URL(request.url);
 						const query = {
+							account: url.searchParams.get("account") ?? undefined,
 							kind: parseKind(url.searchParams.get("kind")),
 							range: parseRange(url.searchParams.get("range")),
 							sort: parseSort(url.searchParams.get("sort")),
 							source: parseSource(url.searchParams.get("source")),
 							since: url.searchParams.get("since") ?? undefined,
 							until: url.searchParams.get("until") ?? undefined,
-							limit: parseNumber(url.searchParams.get("limit")),
-							commentsLimit: parseNumber(url.searchParams.get("commentsLimit")),
+							limit: parseOptionalNumber(url.searchParams.get("limit")),
+							commentsLimit: parseOptionalNumber(
+								url.searchParams.get("commentsLimit"),
+							),
 						} satisfies LinkInsightQuery;
 						return cachedJsonResponse(
 							["link-insights", query],

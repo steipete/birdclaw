@@ -5,6 +5,7 @@ import { requestBackupAutoUpdate } from "#/lib/backup";
 import {
 	jsonResponse,
 	parseBoundedInteger,
+	parseOptionalNumber,
 	runRouteEffect,
 	sensitiveRequestErrorResponse,
 } from "#/lib/http-effect";
@@ -20,12 +21,6 @@ function parseReplyFilter(value: string | null): ReplyFilter {
 		return value;
 	}
 	return "all";
-}
-
-function parseOptionalNumber(value: string | null) {
-	if (!value) return undefined;
-	const parsed = Number(value);
-	return Number.isFinite(parsed) ? parsed : undefined;
 }
 
 function parseDmSort(value: string | null) {

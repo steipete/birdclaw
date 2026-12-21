@@ -9,33 +9,32 @@ import type { DmQuery, TimelineQuery } from "./types";
 
 export type { QueryResponse } from "./api-contracts";
 
+type DmFilters = DmQuery & {
+	conversationId?: string;
+	view?: "list" | "conversation";
+	messageLimit?: number;
+	before?: DmMessageCursor;
+};
+
 export function queryResource(
 	resource: "home" | "mentions" | "authored" | "search" | "dms",
-	filters: (TimelineQuery | DmQuery) & {
-		conversationId?: string;
-		view?: "list" | "conversation";
-		messageLimit?: number;
-		before?: DmMessageCursor;
-	},
+	filters: TimelineQuery | DmFilters,
 ): QueryResponse {
 	if (resource === "dms") {
-		const dmFilters = filters as DmQuery & {
-			conversationId?: string;
-			view?: "list" | "conversation";
-			messageLimit?: number;
-			before?: DmMessageCursor;
-		};
+		const dmFilters = filters as DmFilters;
+		const thread = (id?: string) =>
+			id
+				? getConversationThread(id, {
+						account: dmFilters.account,
+						messageLimit: dmFilters.messageLimit,
+						before: dmFilters.before,
+					})
+				: null;
 		if (dmFilters.view === "conversation") {
 			return {
 				resource,
 				items: [],
-				selectedConversation: dmFilters.conversationId
-					? getConversationThread(dmFilters.conversationId, {
-							account: dmFilters.account,
-							messageLimit: dmFilters.messageLimit,
-							before: dmFilters.before,
-						})
-					: null,
+				selectedConversation: thread(dmFilters.conversationId),
 			};
 		}
 		const items = listDmConversations(dmFilters);
@@ -49,13 +48,7 @@ export function queryResource(
 		return {
 			resource,
 			items,
-			selectedConversation: selectedConversationId
-				? getConversationThread(selectedConversationId, {
-						account: dmFilters.account,
-						messageLimit: dmFilters.messageLimit,
-						before: dmFilters.before,
-					})
-				: null,
+			selectedConversation: thread(selectedConversationId),
 		};
 	}
 

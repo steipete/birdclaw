@@ -4,6 +4,7 @@ import { profileAnalysisStreamEventSchema } from "#/lib/client-stream-contracts"
 import { requestBackupAutoUpdate } from "#/lib/backup";
 import {
 	parseBoundedInteger,
+	parseBoolean,
 	runRouteEffect,
 	sensitiveRequestErrorResponse,
 } from "#/lib/http-effect";
@@ -13,10 +14,6 @@ import {
 	type ProfileAnalysisOptions,
 	type ProfileAnalysisStreamEvent,
 } from "#/lib/profile-analysis";
-
-function parseBoolean(value: string | null) {
-	return value === "true" || value === "1" || value === "yes";
-}
 
 function parseOptions(url: URL): ProfileAnalysisOptions {
 	const conversationDelayMs = parseBoundedInteger(

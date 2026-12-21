@@ -8,6 +8,16 @@ import { inspectSyncCache, writeSyncCache } from "./sync-cache";
 
 export type LiveSyncMode = "auto" | "bird" | "xurl";
 
+export interface LiveSyncProgress {
+	source: "bird" | "xurl" | "cache";
+	fetched: number;
+	total?: number;
+	page?: number;
+	maxPages?: number;
+	pageSize?: number;
+	done: boolean;
+}
+
 export interface LiveTransportAdapter<Source extends string, Payload> {
 	source: Source;
 	fetch: Effect.Effect<Payload, Error>;

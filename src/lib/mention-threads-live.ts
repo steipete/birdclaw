@@ -121,93 +121,33 @@ function parseRawTweet(value: string | null | undefined) {
 	return undefined;
 }
 
-function listRecentMentions(
+function listLocalMentions(
 	db: Database,
 	accountId: string,
 	limit: number,
+	tweetIds?: string[],
 ): LocalMention[] {
+	const ids =
+		tweetIds &&
+		[...new Set(tweetIds.filter((id) => id.trim().length > 0))].slice(0, limit);
+	if (ids?.length === 0) return [];
+	const filter = ids ? `and t.id in (${ids.map(() => "?").join(", ")})` : "";
 	const rows = db
-		.prepare(
-			`
-      with local_mentions as (
-        select
-          t.id,
-          t.created_at as createdAt,
-          t.reply_to_id as replyToId,
-          edge.raw_json as rawJson
-        from tweet_account_edges edge
-        join tweets t on t.id = edge.tweet_id
-		where edge.kind = 'mention' and edge.account_id = ?
-		  and t.deleted_at is null
-		  and t.superseded_at is null
-      )
-      select id, createdAt, replyToId, rawJson
-      from local_mentions
-      order by createdAt desc
-      limit ?
-      `,
-		)
-		.all(accountId, limit) as Array<{
-		id: string;
-		createdAt: string;
-		replyToId: string | null;
-		rawJson: string | null;
-	}>;
-
-	return rows.map((row) => {
-		const rawTweet = parseRawTweet(row.rawJson);
-		return {
-			id: row.id,
-			replyToId:
-				row.replyToId ?? (rawTweet ? getReplyToId(rawTweet) : undefined),
-			conversationId:
-				typeof rawTweet?.conversation_id === "string"
-					? rawTweet.conversation_id
-					: undefined,
-			rawTweet,
-		};
-	});
-}
-
-function listMentionsByIds(
-	db: Database,
-	accountId: string,
-	tweetIds: string[],
-	limit: number,
-): LocalMention[] {
-	const ids = [...new Set(tweetIds.filter((id) => id.trim().length > 0))].slice(
-		0,
-		limit,
-	);
-	if (ids.length === 0) return [];
-	const placeholders = ids.map(() => "?").join(", ");
-	const rows = db
-		.prepare(
-			`
-      select
-        t.id,
-        t.created_at as createdAt,
-        t.reply_to_id as replyToId,
-        coalesce(edge.raw_json, '{}') as rawJson
-      from tweets t
-		join tweet_account_edges edge
-        on edge.tweet_id = t.id
-        and edge.account_id = ?
-        and edge.kind = 'mention'
-      where t.id in (${placeholders})
-		and t.deleted_at is null
-		and t.superseded_at is null
+		.prepare(`
+      select t.id, t.reply_to_id as replyToId, edge.raw_json as rawJson
+      from tweet_account_edges edge
+      join tweets t on t.id = edge.tweet_id
+      where edge.kind = 'mention' and edge.account_id = ?
+        and t.deleted_at is null and t.superseded_at is null
+        ${filter}
       order by t.created_at desc
       limit ?
-      `,
-		)
-		.all(accountId, ...ids, limit) as Array<{
+ `)
+		.all(accountId, ...(ids ?? []), limit) as Array<{
 		id: string;
-		createdAt: string;
 		replyToId: string | null;
 		rawJson: string | null;
 	}>;
-
 	return rows.map((row) => {
 		const rawTweet = parseRawTweet(row.rawJson);
 		return {
@@ -585,14 +525,7 @@ export function syncMentionThreadsEffect({
 			resolveLiveSyncAccount(db, account),
 		);
 		const mentions = yield* trySync(() =>
-			tweetIds
-				? listMentionsByIds(
-						db,
-						resolvedAccount.accountId,
-						tweetIds,
-						parsedLimit,
-					)
-				: listRecentMentions(db, resolvedAccount.accountId, parsedLimit),
+			listLocalMentions(db, resolvedAccount.accountId, parsedLimit, tweetIds),
 		);
 		const mentionIds = mentions.map((mention) => mention.id);
 		const mentionIdSet = new Set(mentionIds);

@@ -1,3 +1,4 @@
+import { asRecord } from "#/lib/json-codec";
 import { Buffer } from "node:buffer";
 import { Data, Effect } from "effect";
 import packageManifest from "../../package.json";
@@ -144,12 +145,6 @@ interface NormalizedStatusTree {
 	tweets: Map<string, XurlTweetData>;
 	users: Map<string, XurlMentionUser>;
 	media: Map<string, XurlMediaItem>;
-}
-
-function asRecord(value: unknown): JsonRecord | null {
-	return value && typeof value === "object" && !Array.isArray(value)
-		? (value as JsonRecord)
-		: null;
 }
 
 function asArray(value: unknown): unknown[] {
