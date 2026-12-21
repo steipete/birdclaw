@@ -1,9 +1,14 @@
 # CHANGELOG
 
-## 0.18.1 - Unreleased
+## 0.18.2 - Unreleased
+
+## 0.18.1 - 2026-12-21
+
+**Highlights:** Keep Link Insights results scoped to the selected account, catch invalid sync modes before jobs run, and update dependency security pins.
 
 - Respect the selected account in Link Insights API queries and keep cached responses separate across accounts.
 - Reject invalid job sync modes before starting a refresh or installing a LaunchAgent.
+- Update security pins for Hono, `@hono/node-server`, and `postcss-selector-parser` while keeping the Node 26.5.1 minimum and pinned Bun canary.
 
 ## 0.18.0 - 2026-12-05
 
