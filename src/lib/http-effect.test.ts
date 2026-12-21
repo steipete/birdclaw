@@ -1,5 +1,5 @@
 import { Effect } from "effect";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	jsonResponse,
 	LOCAL_WEB_PEER_HEADER,
@@ -81,560 +81,234 @@ describe("http Effect helpers", () => {
 		expect(parseBoundedInteger("42", { defaultValue: 4, max: 20 })).toBe(20);
 		expect(parseBoundedInteger("nope", { defaultValue: 4, max: 20 })).toBe(4);
 	});
+});
+
+describe("production web requests", () => {
+	beforeEach(() => {
+		vi.stubEnv("VITEST", undefined);
+		vi.stubEnv("NODE_ENV", "production");
+		vi.stubEnv("BIRDCLAW_WEB_TOKEN", undefined);
+		vi.stubEnv("BIRDCLAW_LOCAL_WEB", undefined);
+		vi.stubEnv("BIRDCLAW_ALLOW_REMOTE_WEB", undefined);
+	});
+	afterEach(() => vi.unstubAllEnvs());
 
 	it("allows default local API requests outside tests", () => {
-		const originalNodeEnv = process.env.NODE_ENV;
-		const originalVitest = process.env.VITEST;
-		const originalToken = process.env.BIRDCLAW_WEB_TOKEN;
-		const originalLocalWeb = process.env.BIRDCLAW_LOCAL_WEB;
-		delete process.env.VITEST;
-		process.env.NODE_ENV = "production";
-		delete process.env.BIRDCLAW_WEB_TOKEN;
-		process.env.BIRDCLAW_LOCAL_WEB = "1";
-
-		try {
-			expect(
-				sensitiveRequestErrorResponse(
-					new Request("http://localhost/api/action", {
-						headers: { "sec-fetch-site": "same-origin" },
-					}),
-				),
-			).toBeNull();
-		} finally {
-			if (originalNodeEnv === undefined) {
-				delete process.env.NODE_ENV;
-			} else {
-				process.env.NODE_ENV = originalNodeEnv;
-			}
-			if (originalVitest === undefined) {
-				delete process.env.VITEST;
-			} else {
-				process.env.VITEST = originalVitest;
-			}
-			if (originalToken === undefined) {
-				delete process.env.BIRDCLAW_WEB_TOKEN;
-			} else {
-				process.env.BIRDCLAW_WEB_TOKEN = originalToken;
-			}
-			if (originalLocalWeb === undefined) {
-				delete process.env.BIRDCLAW_LOCAL_WEB;
-			} else {
-				process.env.BIRDCLAW_LOCAL_WEB = originalLocalWeb;
-			}
-		}
-	});
-
-	it("requires socket provenance in production server mode", () => {
-		const originalNodeEnv = process.env.NODE_ENV;
-		const originalVitest = process.env.VITEST;
-		const originalToken = process.env.BIRDCLAW_WEB_TOKEN;
-		const originalLocalWeb = process.env.BIRDCLAW_LOCAL_WEB;
-		delete process.env.VITEST;
-		process.env.NODE_ENV = "production";
-		delete process.env.BIRDCLAW_WEB_TOKEN;
-		process.env.BIRDCLAW_LOCAL_WEB = "socket";
-
-		try {
-			expect(
-				sensitiveRequestErrorResponse(
-					new Request("http://127.0.0.1/api/action"),
-				)?.status,
-			).toBe(403);
-			expect(
-				sensitiveRequestErrorResponse(
-					new Request("http://127.0.0.1/api/action", {
-						headers: { [LOCAL_WEB_PEER_HEADER]: "1" },
-					}),
-				),
-			).toBeNull();
-		} finally {
-			if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
-			else process.env.NODE_ENV = originalNodeEnv;
-			if (originalVitest === undefined) delete process.env.VITEST;
-			else process.env.VITEST = originalVitest;
-			if (originalToken === undefined) delete process.env.BIRDCLAW_WEB_TOKEN;
-			else process.env.BIRDCLAW_WEB_TOKEN = originalToken;
-			if (originalLocalWeb === undefined) delete process.env.BIRDCLAW_LOCAL_WEB;
-			else process.env.BIRDCLAW_LOCAL_WEB = originalLocalWeb;
-		}
-	});
-
-	it("does not trust localhost Host without local web mode", async () => {
-		const originalNodeEnv = process.env.NODE_ENV;
-		const originalVitest = process.env.VITEST;
-		const originalToken = process.env.BIRDCLAW_WEB_TOKEN;
-		const originalLocalWeb = process.env.BIRDCLAW_LOCAL_WEB;
-		delete process.env.VITEST;
-		process.env.NODE_ENV = "production";
-		delete process.env.BIRDCLAW_WEB_TOKEN;
-		delete process.env.BIRDCLAW_LOCAL_WEB;
-
-		try {
-			const response = sensitiveRequestErrorResponse(
+		vi.stubEnv("BIRDCLAW_LOCAL_WEB", "1");
+		expect(
+			sensitiveRequestErrorResponse(
 				new Request("http://localhost/api/action", {
 					headers: { "sec-fetch-site": "same-origin" },
 				}),
-			);
+			),
+		).toBeNull();
+	});
 
-			expect(response?.status).toBe(403);
-			await expect(response?.json()).resolves.toMatchObject({
-				message: expect.stringContaining("Remote API access requires"),
-			});
-		} finally {
-			if (originalNodeEnv === undefined) {
-				delete process.env.NODE_ENV;
-			} else {
-				process.env.NODE_ENV = originalNodeEnv;
-			}
-			if (originalVitest === undefined) {
-				delete process.env.VITEST;
-			} else {
-				process.env.VITEST = originalVitest;
-			}
-			if (originalToken === undefined) {
-				delete process.env.BIRDCLAW_WEB_TOKEN;
-			} else {
-				process.env.BIRDCLAW_WEB_TOKEN = originalToken;
-			}
-			if (originalLocalWeb === undefined) {
-				delete process.env.BIRDCLAW_LOCAL_WEB;
-			} else {
-				process.env.BIRDCLAW_LOCAL_WEB = originalLocalWeb;
-			}
-		}
+	it("requires socket provenance in production server mode", () => {
+		vi.stubEnv("BIRDCLAW_LOCAL_WEB", "socket");
+		expect(
+			sensitiveRequestErrorResponse(new Request("http://127.0.0.1/api/action"))
+				?.status,
+		).toBe(403);
+		expect(
+			sensitiveRequestErrorResponse(
+				new Request("http://127.0.0.1/api/action", {
+					headers: { [LOCAL_WEB_PEER_HEADER]: "1" },
+				}),
+			),
+		).toBeNull();
+	});
+
+	it("does not trust localhost Host without local web mode", async () => {
+		const response = sensitiveRequestErrorResponse(
+			new Request("http://localhost/api/action", {
+				headers: { "sec-fetch-site": "same-origin" },
+			}),
+		);
+
+		expect(response?.status).toBe(403);
+		await expect(response?.json()).resolves.toMatchObject({
+			message: expect.stringContaining("Remote API access requires"),
+		});
 	});
 
 	it("does not trust forwarded localhost requests as local", async () => {
-		const originalNodeEnv = process.env.NODE_ENV;
-		const originalVitest = process.env.VITEST;
-		const originalToken = process.env.BIRDCLAW_WEB_TOKEN;
-		const originalLocalWeb = process.env.BIRDCLAW_LOCAL_WEB;
-		delete process.env.VITEST;
-		process.env.NODE_ENV = "production";
-		delete process.env.BIRDCLAW_WEB_TOKEN;
-		process.env.BIRDCLAW_LOCAL_WEB = "1";
+		vi.stubEnv("BIRDCLAW_LOCAL_WEB", "1");
+		const response = sensitiveRequestErrorResponse(
+			new Request("http://localhost/api/action", {
+				headers: {
+					"sec-fetch-site": "same-origin",
+					"x-forwarded-for": "203.0.113.10",
+				},
+			}),
+		);
 
-		try {
-			const response = sensitiveRequestErrorResponse(
-				new Request("http://localhost/api/action", {
-					headers: {
-						"sec-fetch-site": "same-origin",
-						"x-forwarded-for": "203.0.113.10",
-					},
-				}),
-			);
-
-			expect(response?.status).toBe(403);
-			await expect(response?.json()).resolves.toMatchObject({
-				message: expect.stringContaining("Remote API access requires"),
-			});
-		} finally {
-			if (originalNodeEnv === undefined) {
-				delete process.env.NODE_ENV;
-			} else {
-				process.env.NODE_ENV = originalNodeEnv;
-			}
-			if (originalVitest === undefined) {
-				delete process.env.VITEST;
-			} else {
-				process.env.VITEST = originalVitest;
-			}
-			if (originalToken === undefined) {
-				delete process.env.BIRDCLAW_WEB_TOKEN;
-			} else {
-				process.env.BIRDCLAW_WEB_TOKEN = originalToken;
-			}
-			if (originalLocalWeb === undefined) {
-				delete process.env.BIRDCLAW_LOCAL_WEB;
-			} else {
-				process.env.BIRDCLAW_LOCAL_WEB = originalLocalWeb;
-			}
-		}
+		expect(response?.status).toBe(403);
+		await expect(response?.json()).resolves.toMatchObject({
+			message: expect.stringContaining("Remote API access requires"),
+		});
 	});
 
 	it("requires remote web opt-in for remote sensitive API requests outside tests", async () => {
-		const originalNodeEnv = process.env.NODE_ENV;
-		const originalVitest = process.env.VITEST;
-		const originalToken = process.env.BIRDCLAW_WEB_TOKEN;
-		delete process.env.VITEST;
-		process.env.NODE_ENV = "production";
-		delete process.env.BIRDCLAW_WEB_TOKEN;
+		const response = sensitiveRequestErrorResponse(
+			new Request("https://birdclaw.example/api/action"),
+		);
 
-		try {
-			const response = sensitiveRequestErrorResponse(
-				new Request("https://birdclaw.example/api/action"),
-			);
-
-			expect(response?.status).toBe(403);
-			await expect(response?.json()).resolves.toMatchObject({
-				message: expect.stringContaining("Remote API access requires"),
-			});
-		} finally {
-			if (originalNodeEnv === undefined) {
-				delete process.env.NODE_ENV;
-			} else {
-				process.env.NODE_ENV = originalNodeEnv;
-			}
-			if (originalVitest === undefined) {
-				delete process.env.VITEST;
-			} else {
-				process.env.VITEST = originalVitest;
-			}
-			if (originalToken === undefined) {
-				delete process.env.BIRDCLAW_WEB_TOKEN;
-			} else {
-				process.env.BIRDCLAW_WEB_TOKEN = originalToken;
-			}
-		}
+		expect(response?.status).toBe(403);
+		await expect(response?.json()).resolves.toMatchObject({
+			message: expect.stringContaining("Remote API access requires"),
+		});
 	});
 
 	it("accepts trusted remote private-proxy requests without a token", () => {
-		const originalNodeEnv = process.env.NODE_ENV;
-		const originalVitest = process.env.VITEST;
-		const originalToken = process.env.BIRDCLAW_WEB_TOKEN;
-		const originalAllowRemote = process.env.BIRDCLAW_ALLOW_REMOTE_WEB;
-		const originalLocalWeb = process.env.BIRDCLAW_LOCAL_WEB;
-		delete process.env.VITEST;
-		process.env.NODE_ENV = "production";
-		delete process.env.BIRDCLAW_WEB_TOKEN;
-		process.env.BIRDCLAW_ALLOW_REMOTE_WEB = "1";
-		delete process.env.BIRDCLAW_LOCAL_WEB;
-
-		try {
-			expect(
-				sensitiveRequestErrorResponse(
-					new Request("http://clawmac.sheep-coho.ts.net/api/action", {
-						headers: {
-							"sec-fetch-site": "same-origin",
-							"x-forwarded-host": "clawmac.sheep-coho.ts.net",
-							"x-forwarded-proto": "https",
-						},
-					}),
-				),
-			).toBeNull();
-			expect(
-				sensitiveRequestErrorResponse(
-					new Request("http://clawmac.sheep-coho.ts.net/api/action", {
-						headers: {
-							"x-forwarded-host": "clawmac.sheep-coho.ts.net",
-							"x-forwarded-proto": "https",
-						},
-					}),
-				),
-			).toBeNull();
-			expect(
-				sensitiveRequestErrorResponse(
-					new Request("http://clawmac.sheep-coho.ts.net/api/action", {
-						headers: { "sec-fetch-site": "cross-site" },
-					}),
-				)?.status,
-			).toBe(403);
-		} finally {
-			if (originalNodeEnv === undefined) {
-				delete process.env.NODE_ENV;
-			} else {
-				process.env.NODE_ENV = originalNodeEnv;
-			}
-			if (originalVitest === undefined) {
-				delete process.env.VITEST;
-			} else {
-				process.env.VITEST = originalVitest;
-			}
-			if (originalToken === undefined) {
-				delete process.env.BIRDCLAW_WEB_TOKEN;
-			} else {
-				process.env.BIRDCLAW_WEB_TOKEN = originalToken;
-			}
-			if (originalAllowRemote === undefined) {
-				delete process.env.BIRDCLAW_ALLOW_REMOTE_WEB;
-			} else {
-				process.env.BIRDCLAW_ALLOW_REMOTE_WEB = originalAllowRemote;
-			}
-			if (originalLocalWeb === undefined) {
-				delete process.env.BIRDCLAW_LOCAL_WEB;
-			} else {
-				process.env.BIRDCLAW_LOCAL_WEB = originalLocalWeb;
-			}
-		}
+		vi.stubEnv("BIRDCLAW_ALLOW_REMOTE_WEB", "1");
+		expect(
+			sensitiveRequestErrorResponse(
+				new Request("http://clawmac.sheep-coho.ts.net/api/action", {
+					headers: {
+						"sec-fetch-site": "same-origin",
+						"x-forwarded-host": "clawmac.sheep-coho.ts.net",
+						"x-forwarded-proto": "https",
+					},
+				}),
+			),
+		).toBeNull();
+		expect(
+			sensitiveRequestErrorResponse(
+				new Request("http://clawmac.sheep-coho.ts.net/api/action", {
+					headers: {
+						"x-forwarded-host": "clawmac.sheep-coho.ts.net",
+						"x-forwarded-proto": "https",
+					},
+				}),
+			),
+		).toBeNull();
+		expect(
+			sensitiveRequestErrorResponse(
+				new Request("http://clawmac.sheep-coho.ts.net/api/action", {
+					headers: { "sec-fetch-site": "cross-site" },
+				}),
+			)?.status,
+		).toBe(403);
 	});
 
 	it("requires configured remote tokens even with trusted remote web enabled", () => {
-		const originalNodeEnv = process.env.NODE_ENV;
-		const originalVitest = process.env.VITEST;
-		const originalToken = process.env.BIRDCLAW_WEB_TOKEN;
-		const originalAllowRemote = process.env.BIRDCLAW_ALLOW_REMOTE_WEB;
-		const originalLocalWeb = process.env.BIRDCLAW_LOCAL_WEB;
-		delete process.env.VITEST;
-		process.env.NODE_ENV = "production";
-		process.env.BIRDCLAW_WEB_TOKEN = "secret";
-		process.env.BIRDCLAW_ALLOW_REMOTE_WEB = "1";
-		delete process.env.BIRDCLAW_LOCAL_WEB;
-
-		try {
-			expect(
-				sensitiveRequestErrorResponse(
-					new Request("http://clawmac.sheep-coho.ts.net/api/action", {
-						headers: { "sec-fetch-site": "same-origin" },
-					}),
-				)?.status,
-			).toBe(403);
-			expect(
-				sensitiveRequestErrorResponse(
-					new Request("http://clawmac.sheep-coho.ts.net/api/action", {
-						headers: {
-							"sec-fetch-site": "same-origin",
-							"x-birdclaw-token": "wrong",
-						},
-					}),
-				)?.status,
-			).toBe(403);
-			expect(
-				sensitiveRequestErrorResponse(
-					new Request("http://clawmac.sheep-coho.ts.net/api/action", {
-						headers: { "x-birdclaw-token": "secret" },
-					}),
-				),
-			).toBeNull();
-		} finally {
-			if (originalNodeEnv === undefined) {
-				delete process.env.NODE_ENV;
-			} else {
-				process.env.NODE_ENV = originalNodeEnv;
-			}
-			if (originalVitest === undefined) {
-				delete process.env.VITEST;
-			} else {
-				process.env.VITEST = originalVitest;
-			}
-			if (originalToken === undefined) {
-				delete process.env.BIRDCLAW_WEB_TOKEN;
-			} else {
-				process.env.BIRDCLAW_WEB_TOKEN = originalToken;
-			}
-			if (originalAllowRemote === undefined) {
-				delete process.env.BIRDCLAW_ALLOW_REMOTE_WEB;
-			} else {
-				process.env.BIRDCLAW_ALLOW_REMOTE_WEB = originalAllowRemote;
-			}
-			if (originalLocalWeb === undefined) {
-				delete process.env.BIRDCLAW_LOCAL_WEB;
-			} else {
-				process.env.BIRDCLAW_LOCAL_WEB = originalLocalWeb;
-			}
-		}
+		vi.stubEnv("BIRDCLAW_WEB_TOKEN", "secret");
+		vi.stubEnv("BIRDCLAW_ALLOW_REMOTE_WEB", "1");
+		expect(
+			sensitiveRequestErrorResponse(
+				new Request("http://clawmac.sheep-coho.ts.net/api/action", {
+					headers: { "sec-fetch-site": "same-origin" },
+				}),
+			)?.status,
+		).toBe(403);
+		expect(
+			sensitiveRequestErrorResponse(
+				new Request("http://clawmac.sheep-coho.ts.net/api/action", {
+					headers: {
+						"sec-fetch-site": "same-origin",
+						"x-birdclaw-token": "wrong",
+					},
+				}),
+			)?.status,
+		).toBe(403);
+		expect(
+			sensitiveRequestErrorResponse(
+				new Request("http://clawmac.sheep-coho.ts.net/api/action", {
+					headers: { "x-birdclaw-token": "secret" },
+				}),
+			),
+		).toBeNull();
 	});
 
 	it("rejects cross-site local API requests without a token", async () => {
-		const originalNodeEnv = process.env.NODE_ENV;
-		const originalVitest = process.env.VITEST;
-		const originalToken = process.env.BIRDCLAW_WEB_TOKEN;
-		delete process.env.VITEST;
-		process.env.NODE_ENV = "production";
-		delete process.env.BIRDCLAW_WEB_TOKEN;
+		const response = sensitiveRequestErrorResponse(
+			new Request("http://localhost/api/action", {
+				headers: { "sec-fetch-site": "cross-site" },
+			}),
+		);
 
-		try {
-			const response = sensitiveRequestErrorResponse(
-				new Request("http://localhost/api/action", {
-					headers: { "sec-fetch-site": "cross-site" },
-				}),
-			);
-
-			expect(response?.status).toBe(403);
-			await expect(response?.json()).resolves.toMatchObject({
-				message: "Cross-site web API access is disabled",
-			});
-		} finally {
-			if (originalNodeEnv === undefined) {
-				delete process.env.NODE_ENV;
-			} else {
-				process.env.NODE_ENV = originalNodeEnv;
-			}
-			if (originalVitest === undefined) {
-				delete process.env.VITEST;
-			} else {
-				process.env.VITEST = originalVitest;
-			}
-			if (originalToken === undefined) {
-				delete process.env.BIRDCLAW_WEB_TOKEN;
-			} else {
-				process.env.BIRDCLAW_WEB_TOKEN = originalToken;
-			}
-		}
+		expect(response?.status).toBe(403);
+		await expect(response?.json()).resolves.toMatchObject({
+			message: "Cross-site web API access is disabled",
+		});
 	});
 
 	it("accepts valid local web tokens and keeps remote access opt-in", () => {
-		const originalNodeEnv = process.env.NODE_ENV;
-		const originalVitest = process.env.VITEST;
-		const originalToken = process.env.BIRDCLAW_WEB_TOKEN;
-		const originalAllowRemote = process.env.BIRDCLAW_ALLOW_REMOTE_WEB;
-		const originalLocalWeb = process.env.BIRDCLAW_LOCAL_WEB;
-		delete process.env.VITEST;
-		process.env.NODE_ENV = "production";
-		process.env.BIRDCLAW_WEB_TOKEN = "secret";
-		process.env.BIRDCLAW_LOCAL_WEB = "1";
-		delete process.env.BIRDCLAW_ALLOW_REMOTE_WEB;
+		vi.stubEnv("BIRDCLAW_WEB_TOKEN", "secret");
+		vi.stubEnv("BIRDCLAW_LOCAL_WEB", "1");
+		expect(
+			sensitiveRequestErrorResponse(
+				new Request("http://localhost/api/action", {
+					headers: { "sec-fetch-site": "same-origin" },
+				}),
+			),
+		).toBeNull();
+		expect(
+			sensitiveRequestErrorResponse(
+				new Request("http://localhost/api/action", {
+					headers: { "x-birdclaw-token": "secret" },
+				}),
+			),
+		).toBeNull();
+		expect(
+			sensitiveRequestErrorResponse(
+				new Request("https://birdclaw.example/api/action", {
+					headers: { "x-birdclaw-token": "secret" },
+				}),
+			)?.status,
+		).toBe(403);
 
-		try {
-			expect(
-				sensitiveRequestErrorResponse(
-					new Request("http://localhost/api/action", {
-						headers: { "sec-fetch-site": "same-origin" },
-					}),
-				),
-			).toBeNull();
-			expect(
-				sensitiveRequestErrorResponse(
-					new Request("http://localhost/api/action", {
-						headers: { "x-birdclaw-token": "secret" },
-					}),
-				),
-			).toBeNull();
-			expect(
-				sensitiveRequestErrorResponse(
-					new Request("https://birdclaw.example/api/action", {
-						headers: { "x-birdclaw-token": "secret" },
-					}),
-				)?.status,
-			).toBe(403);
-
-			process.env.BIRDCLAW_ALLOW_REMOTE_WEB = "1";
-			expect(
-				sensitiveRequestErrorResponse(
-					new Request("https://birdclaw.example/api/action", {
-						headers: { "x-birdclaw-token": "secret" },
-					}),
-				),
-			).toBeNull();
-		} finally {
-			if (originalNodeEnv === undefined) {
-				delete process.env.NODE_ENV;
-			} else {
-				process.env.NODE_ENV = originalNodeEnv;
-			}
-			if (originalVitest === undefined) {
-				delete process.env.VITEST;
-			} else {
-				process.env.VITEST = originalVitest;
-			}
-			if (originalToken === undefined) {
-				delete process.env.BIRDCLAW_WEB_TOKEN;
-			} else {
-				process.env.BIRDCLAW_WEB_TOKEN = originalToken;
-			}
-			if (originalAllowRemote === undefined) {
-				delete process.env.BIRDCLAW_ALLOW_REMOTE_WEB;
-			} else {
-				process.env.BIRDCLAW_ALLOW_REMOTE_WEB = originalAllowRemote;
-			}
-			if (originalLocalWeb === undefined) {
-				delete process.env.BIRDCLAW_LOCAL_WEB;
-			} else {
-				process.env.BIRDCLAW_LOCAL_WEB = originalLocalWeb;
-			}
-		}
+		vi.stubEnv("BIRDCLAW_ALLOW_REMOTE_WEB", "1");
+		expect(
+			sensitiveRequestErrorResponse(
+				new Request("https://birdclaw.example/api/action", {
+					headers: { "x-birdclaw-token": "secret" },
+				}),
+			),
+		).toBeNull();
 	});
 
 	it("accepts tokened same-origin requests through forwarded https proxies", () => {
-		const originalNodeEnv = process.env.NODE_ENV;
-		const originalVitest = process.env.VITEST;
-		const originalToken = process.env.BIRDCLAW_WEB_TOKEN;
-		const originalAllowRemote = process.env.BIRDCLAW_ALLOW_REMOTE_WEB;
-		const originalLocalWeb = process.env.BIRDCLAW_LOCAL_WEB;
-		delete process.env.VITEST;
-		process.env.NODE_ENV = "production";
-		process.env.BIRDCLAW_WEB_TOKEN = "secret";
-		process.env.BIRDCLAW_ALLOW_REMOTE_WEB = "1";
-		delete process.env.BIRDCLAW_LOCAL_WEB;
-
-		try {
-			expect(
-				sensitiveRequestErrorResponse(
-					new Request("http://clawmac.sheep-coho.ts.net/api/action", {
-						headers: {
-							origin: "https://clawmac.sheep-coho.ts.net",
-							"x-birdclaw-token": "secret",
-							"x-forwarded-host": "clawmac.sheep-coho.ts.net",
-							"x-forwarded-proto": "https",
-						},
-					}),
-				),
-			).toBeNull();
-			expect(
-				sensitiveRequestErrorResponse(
-					new Request("http://clawmac.sheep-coho.ts.net/api/action", {
-						headers: {
-							origin: "https://evil.example",
-							"x-birdclaw-token": "secret",
-							"x-forwarded-host": "clawmac.sheep-coho.ts.net",
-							"x-forwarded-proto": "https",
-						},
-					}),
-				)?.status,
-			).toBe(403);
-		} finally {
-			if (originalNodeEnv === undefined) {
-				delete process.env.NODE_ENV;
-			} else {
-				process.env.NODE_ENV = originalNodeEnv;
-			}
-			if (originalVitest === undefined) {
-				delete process.env.VITEST;
-			} else {
-				process.env.VITEST = originalVitest;
-			}
-			if (originalToken === undefined) {
-				delete process.env.BIRDCLAW_WEB_TOKEN;
-			} else {
-				process.env.BIRDCLAW_WEB_TOKEN = originalToken;
-			}
-			if (originalAllowRemote === undefined) {
-				delete process.env.BIRDCLAW_ALLOW_REMOTE_WEB;
-			} else {
-				process.env.BIRDCLAW_ALLOW_REMOTE_WEB = originalAllowRemote;
-			}
-			if (originalLocalWeb === undefined) {
-				delete process.env.BIRDCLAW_LOCAL_WEB;
-			} else {
-				process.env.BIRDCLAW_LOCAL_WEB = originalLocalWeb;
-			}
-		}
+		vi.stubEnv("BIRDCLAW_WEB_TOKEN", "secret");
+		vi.stubEnv("BIRDCLAW_ALLOW_REMOTE_WEB", "1");
+		expect(
+			sensitiveRequestErrorResponse(
+				new Request("http://clawmac.sheep-coho.ts.net/api/action", {
+					headers: {
+						origin: "https://clawmac.sheep-coho.ts.net",
+						"x-birdclaw-token": "secret",
+						"x-forwarded-host": "clawmac.sheep-coho.ts.net",
+						"x-forwarded-proto": "https",
+					},
+				}),
+			),
+		).toBeNull();
+		expect(
+			sensitiveRequestErrorResponse(
+				new Request("http://clawmac.sheep-coho.ts.net/api/action", {
+					headers: {
+						origin: "https://evil.example",
+						"x-birdclaw-token": "secret",
+						"x-forwarded-host": "clawmac.sheep-coho.ts.net",
+						"x-forwarded-proto": "https",
+					},
+				}),
+			)?.status,
+		).toBe(403);
 	});
 
 	it("treats malformed token cookies as invalid credentials", async () => {
-		const originalNodeEnv = process.env.NODE_ENV;
-		const originalVitest = process.env.VITEST;
-		const originalToken = process.env.BIRDCLAW_WEB_TOKEN;
-		delete process.env.VITEST;
-		process.env.NODE_ENV = "production";
-		process.env.BIRDCLAW_WEB_TOKEN = "secret";
+		vi.stubEnv("BIRDCLAW_WEB_TOKEN", "secret");
+		const response = sensitiveRequestErrorResponse(
+			new Request("http://localhost/api/action", {
+				headers: { cookie: "birdclaw_token=%" },
+			}),
+		);
 
-		try {
-			const response = sensitiveRequestErrorResponse(
-				new Request("http://localhost/api/action", {
-					headers: { cookie: "birdclaw_token=%" },
-				}),
-			);
-
-			expect(response?.status).toBe(403);
-			await expect(response?.json()).resolves.toMatchObject({
-				message: "Invalid web token",
-			});
-		} finally {
-			if (originalNodeEnv === undefined) {
-				delete process.env.NODE_ENV;
-			} else {
-				process.env.NODE_ENV = originalNodeEnv;
-			}
-			if (originalVitest === undefined) {
-				delete process.env.VITEST;
-			} else {
-				process.env.VITEST = originalVitest;
-			}
-			if (originalToken === undefined) {
-				delete process.env.BIRDCLAW_WEB_TOKEN;
-			} else {
-				process.env.BIRDCLAW_WEB_TOKEN = originalToken;
-			}
-		}
+		expect(response?.status).toBe(403);
+		await expect(response?.json()).resolves.toMatchObject({
+			message: "Invalid web token",
+		});
 	});
 });

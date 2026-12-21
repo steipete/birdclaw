@@ -1,11 +1,8 @@
 // @vitest-environment node
-import { mkdtempSync, rmSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import { useTestHome } from "../test/test-home";
 import { Effect, Either } from "effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { resetBirdclawPathsForTests } from "./config";
-import { getNativeDb, resetDatabaseForTests } from "./db";
+import { getNativeDb } from "./db";
 
 const mocks = vi.hoisted(() => ({
 	searchTweetsViaBird: vi.fn(),
@@ -30,15 +27,7 @@ vi.mock("./xurl", async () => ({
 		}),
 }));
 
-const tempRoots: string[] = [];
-
-function setupTempHome() {
-	const tempRoot = mkdtempSync(path.join(os.tmpdir(), "birdclaw-search-"));
-	tempRoots.push(tempRoot);
-	process.env.BIRDCLAW_HOME = tempRoot;
-	resetBirdclawPathsForTests();
-	resetDatabaseForTests();
-}
+useTestHome();
 
 function payload(ids: string[], nextToken?: string) {
 	const userId = (id: string) =>
@@ -74,25 +63,16 @@ function payload(ids: string[], nextToken?: string) {
 }
 
 beforeEach(() => {
-	setupTempHome();
 	mocks.searchTweetsViaBird.mockReset();
 	mocks.searchRecentTweets.mockReset();
 });
 
 afterEach(() => {
-	delete process.env.BIRDCLAW_PREFERRED_TRANSPORT;
-	resetDatabaseForTests();
-	resetBirdclawPathsForTests();
-	delete process.env.BIRDCLAW_HOME;
 	vi.clearAllMocks();
-	for (const tempRoot of tempRoots.splice(0)) {
-		rmSync(tempRoot, { recursive: true, force: true });
-	}
 });
 
 describe("live tweet search sync", () => {
 	it("uses the preferred auto source without reading both transports, and falls back", async () => {
-		setupTempHome();
 		process.env.BIRDCLAW_PREFERRED_TRANSPORT = "bird";
 		mocks.searchTweetsViaBird.mockResolvedValue(payload(["bird_preferred"]));
 		mocks.searchRecentTweets.mockResolvedValue(payload(["xurl_fallback"]));
