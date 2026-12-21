@@ -1,7 +1,6 @@
 // @vitest-environment node
-import { mkdtempSync, rmSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import { useTestHome } from "../test/test-home";
+import { sseFrame, streamResponse } from "../test/sse";
 import { Effect } from "effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -42,38 +41,12 @@ vi.mock("./timeline-live", () => ({
 		}),
 }));
 
-import { resetBirdclawPathsForTests } from "./config";
-import { resetDatabaseForTests } from "./db";
 import { streamPeriodDigest } from "./period-digest";
 
-const tempRoots: string[] = [];
-
-function setupTempHome() {
-	const tempRoot = mkdtempSync(path.join(os.tmpdir(), "birdclaw-digest-live-"));
-	tempRoots.push(tempRoot);
-	process.env.BIRDCLAW_HOME = tempRoot;
-	resetBirdclawPathsForTests();
-	resetDatabaseForTests();
-}
-
-function sseFrame(value: unknown) {
-	return `data: ${JSON.stringify(value)}\n\n`;
-}
-
-function streamResponse(text: string) {
-	return new Response(
-		new ReadableStream({
-			start(controller) {
-				controller.enqueue(new TextEncoder().encode(text));
-				controller.close();
-			},
-		}),
-	);
-}
+useTestHome();
 
 describe("period digest live refresh", () => {
 	beforeEach(() => {
-		setupTempHome();
 		process.env.OPENAI_API_KEY = "test-key";
 		maybeAutoSyncBackupMock.mockReset();
 		syncHomeTimelineMock.mockReset();
@@ -102,14 +75,7 @@ describe("period digest live refresh", () => {
 	});
 
 	afterEach(() => {
-		resetDatabaseForTests();
-		resetBirdclawPathsForTests();
-		delete process.env.BIRDCLAW_HOME;
-		delete process.env.OPENAI_API_KEY;
 		vi.unstubAllGlobals();
-		for (const tempRoot of tempRoots.splice(0)) {
-			rmSync(tempRoot, { recursive: true, force: true });
-		}
 	});
 
 	it("serves cached digests before hydrating mention threads", async () => {

@@ -1,11 +1,8 @@
 // @vitest-environment node
-import { mkdtempSync, rmSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import { useTestHome } from "../test/test-home";
 import { Effect } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { resetBirdclawPathsForTests } from "./config";
-import { getNativeDb, resetDatabaseForTests } from "./db";
+import { getNativeDb } from "./db";
 import { listInboxItems, scoreInbox } from "./inbox";
 
 const scoreMock = vi.fn();
@@ -19,31 +16,14 @@ vi.mock("./openai", async () => {
 	};
 });
 
-const tempRoots: string[] = [];
-
-function setupTempHome() {
-	const tempRoot = mkdtempSync(path.join(os.tmpdir(), "birdclaw-inbox-"));
-	tempRoots.push(tempRoot);
-	process.env.BIRDCLAW_HOME = tempRoot;
-	resetBirdclawPathsForTests();
-	resetDatabaseForTests();
-}
+useTestHome();
 
 afterEach(() => {
-	resetDatabaseForTests();
-	resetBirdclawPathsForTests();
-	delete process.env.BIRDCLAW_HOME;
 	scoreMock.mockReset();
-
-	for (const tempRoot of tempRoots.splice(0)) {
-		rmSync(tempRoot, { recursive: true, force: true });
-	}
 });
 
 describe("inbox", () => {
 	it("filters mixed items by score floor", () => {
-		setupTempHome();
-
 		const result = listInboxItems({
 			kind: "mixed",
 			hideLowSignal: true,
@@ -56,7 +36,6 @@ describe("inbox", () => {
 	});
 
 	it("prefers stored OpenAI scores when present", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		db.prepare(
 			`
@@ -82,7 +61,6 @@ describe("inbox", () => {
 	});
 
 	it("writes fresh OpenAI scores back to sqlite", async () => {
-		setupTempHome();
 		scoreMock.mockResolvedValue({
 			model: "gpt-test",
 			score: 66,
@@ -113,7 +91,6 @@ describe("inbox", () => {
 	});
 
 	it("exposes inbox scoring as a lazy Effect program", async () => {
-		setupTempHome();
 		scoreMock.mockResolvedValue({
 			model: "gpt-test",
 			score: 66,

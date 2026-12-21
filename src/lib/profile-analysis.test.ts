@@ -1,11 +1,8 @@
 // @vitest-environment node
-import { mkdtempSync, rmSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import { useTestHome } from "../test/test-home";
 import { Effect, Either } from "effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { resetBirdclawPathsForTests } from "./config";
-import { getNativeDb, resetDatabaseForTests } from "./db";
+import { getNativeDb } from "./db";
 import {
 	streamProfileAnalysis,
 	streamProfileAnalysisEffect,
@@ -28,15 +25,7 @@ vi.mock("./xurl", () => ({
 		mocks.searchRecentByConversationIdEffect(...args),
 }));
 
-const tempRoots: string[] = [];
-
-function setupTempHome() {
-	const tempRoot = mkdtempSync(path.join(os.tmpdir(), "birdclaw-profile-ai-"));
-	tempRoots.push(tempRoot);
-	process.env.BIRDCLAW_HOME = tempRoot;
-	resetBirdclawPathsForTests();
-	resetDatabaseForTests();
-}
+useTestHome();
 
 const profileUser = {
 	id: "42",
@@ -49,7 +38,6 @@ const profileUser = {
 };
 
 beforeEach(() => {
-	setupTempHome();
 	process.env.OPENAI_API_KEY = "test-key";
 	process.env.BIRDCLAW_PROFILE_ANALYSIS_CONVERSATION_DELAY_MS = "0";
 	process.env.BIRDCLAW_PROFILE_ANALYSIS_RATE_LIMIT_RETRY_MS = "0";
@@ -121,19 +109,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-	resetDatabaseForTests();
-	resetBirdclawPathsForTests();
-	delete process.env.BIRDCLAW_HOME;
-	delete process.env.OPENAI_API_KEY;
-	delete process.env.BIRDCLAW_PROFILE_ANALYSIS_CONVERSATION_DELAY_MS;
-	delete process.env.BIRDCLAW_PROFILE_ANALYSIS_RATE_LIMIT_RETRY_MS;
-	delete process.env.BIRDCLAW_PROFILE_ANALYSIS_RATE_LIMIT_MAX_RETRIES;
-	delete process.env.BIRDCLAW_PROFILE_ANALYSIS_ACCOUNT;
 	vi.unstubAllGlobals();
 	vi.unstubAllEnvs();
-	for (const tempRoot of tempRoots.splice(0)) {
-		rmSync(tempRoot, { recursive: true, force: true });
-	}
 });
 
 describe("profile analysis", () => {

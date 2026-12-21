@@ -1,11 +1,8 @@
 // @vitest-environment node
-import { mkdtempSync, rmSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import { useTestHome } from "../test/test-home";
 import { Effect } from "effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { resetBirdclawPathsForTests } from "./config";
-import { getNativeDb, resetDatabaseForTests } from "./db";
+import { getNativeDb } from "./db";
 import { refreshSearchRows } from "./search-index";
 import { NativeSqliteDatabase } from "./sqlite";
 import { listInboxItems } from "./inbox";
@@ -99,15 +96,7 @@ vi.mock("./xurl", async () => {
 	};
 });
 
-const tempRoots: string[] = [];
-
-function setupTempHome() {
-	const tempRoot = mkdtempSync(path.join(os.tmpdir(), "birdclaw-test-"));
-	tempRoots.push(tempRoot);
-	process.env.BIRDCLAW_HOME = tempRoot;
-	resetBirdclawPathsForTests();
-	resetDatabaseForTests();
-}
+useTestHome();
 
 type TestDatabase = ReturnType<typeof getNativeDb>;
 
@@ -177,22 +166,12 @@ function insertTestCollection(
 }
 
 afterEach(() => {
-	resetDatabaseForTests();
-	resetBirdclawPathsForTests();
-	delete process.env.BIRDCLAW_HOME;
 	mocks.findArchives.mockReset();
 	mocks.getTransportStatus.mockReset();
 	mocks.postViaXurl.mockReset();
 	mocks.replyViaXurl.mockReset();
 	mocks.dmViaXurl.mockReset();
 	mocks.lookupAuthenticatedUser.mockReset();
-	delete process.env.BIRDCLAW_DISABLE_LIVE_WRITES;
-	delete process.env.BIRDCLAW_E2E;
-	delete process.env.BIRDCLAW_E2E_FAKE_LIVE_WRITES;
-
-	for (const tempRoot of tempRoots.splice(0)) {
-		rmSync(tempRoot, { recursive: true, force: true });
-	}
 });
 
 describe("query models", () => {
@@ -223,8 +202,6 @@ describe("query models", () => {
 	});
 
 	it("filters DM conversations by follower threshold and reply state", () => {
-		setupTempHome();
-
 		const unreplied = listDmConversations({
 			replyFilter: "unreplied",
 			minFollowers: 1000,
@@ -238,8 +215,6 @@ describe("query models", () => {
 	});
 
 	it("filters DM conversations by derived influence score", () => {
-		setupTempHome();
-
 		const highSignal = listDmConversations({
 			minInfluenceScore: 120,
 			sort: "followers",
@@ -254,7 +229,6 @@ describe("query models", () => {
 	});
 
 	it("sorts DM conversations by follower count before applying the limit", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		db.prepare("update dm_conversations set last_message_at = ?").run(
 			"2026-05-01T00:00:00.000Z",
@@ -272,8 +246,6 @@ describe("query models", () => {
 	});
 
 	it("applies influence score filters before follower-sort limits", () => {
-		setupTempHome();
-
 		const filtered = listDmConversations({
 			maxInfluenceScore: 100,
 			sort: "followers",
@@ -284,8 +256,6 @@ describe("query models", () => {
 	});
 
 	it("returns no DMs when max influence score is below the minimum follower score", () => {
-		setupTempHome();
-
 		const filtered = listDmConversations({
 			maxInfluenceScore: 10,
 			sort: "followers",
@@ -295,7 +265,6 @@ describe("query models", () => {
 	});
 
 	it("filters DM conversations by accepted/request inbox", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		db.prepare(
 			"update dm_conversations set inbox_kind = 'request' where id = ?",
@@ -316,7 +285,6 @@ describe("query models", () => {
 	});
 
 	it("applies live DM request mutations to the local store", async () => {
-		setupTempHome();
 		const db = getNativeDb();
 		db.prepare(
 			"update dm_conversations set inbox_kind = 'request' where id = ?",
@@ -361,8 +329,6 @@ describe("query models", () => {
 	});
 
 	it("filters DM conversations by participant, search, and upper bounds", () => {
-		setupTempHome();
-
 		const filtered = listDmConversations({
 			participant: "amelia",
 			search: "context rail",
@@ -379,7 +345,6 @@ describe("query models", () => {
 	});
 
 	it("filters DM conversations by time before applying the limit", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		db.prepare(
 			"update dm_conversations set last_message_at = ? where id in ('dm_001', 'dm_002', 'dm_003')",
@@ -398,7 +363,6 @@ describe("query models", () => {
 	});
 
 	it("uses the latest matching DM message as the search snippet", () => {
-		setupTempHome();
 		const db = getNativeDb();
 
 		const messages = [
@@ -441,7 +405,6 @@ describe("query models", () => {
 	});
 
 	it("keeps the latest three DM matches when ranking a large matching thread", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const insert = db.prepare(
 			"insert into dm_messages(id, conversation_id, sender_profile_id, text, created_at, direction, is_replied, media_count) values (?, 'dm_001', 'profile_me', 'rankneedle', '2030-01-01', 'outbound', 0, 0)",
@@ -468,7 +431,6 @@ describe("query models", () => {
 	});
 
 	it("returns nearby DM context when requested for search results", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const messages = [
 			{
@@ -518,7 +480,6 @@ describe("query models", () => {
 	});
 
 	it("sanitizes handle-shaped DM search queries for FTS", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		db.prepare(
 			`
@@ -549,23 +510,18 @@ describe("query models", () => {
 	it.each(["!!!", "???", "$", "🔥", "---", "@"])(
 		"does not drop a non-tokenizing DM search: %j",
 		(search) => {
-			setupTempHome();
 			expect(listDmConversations({})).not.toHaveLength(0);
 			expect(listDmConversations({ search, context: 1 })).toEqual([]);
 		},
 	);
 
 	it("omits DM search snippets when no query is provided", () => {
-		setupTempHome();
-
 		const items = listDmConversations({ limit: 1 });
 
 		expect(items[0]).not.toHaveProperty("searchSnippet");
 	});
 
 	it("hydrates a selected conversation thread with sender context", () => {
-		setupTempHome();
-
 		const thread = getConversationThread("dm_003");
 
 		expect(thread?.conversation.participant.handle).toBe("amelia");
@@ -573,8 +529,6 @@ describe("query models", () => {
 	});
 
 	it("returns unreplied mention filters correctly", () => {
-		setupTempHome();
-
 		const mentions = listTimelineItems({
 			resource: "mentions",
 			replyFilter: "unreplied",
@@ -595,7 +549,6 @@ describe("query models", () => {
 		"!!! from:sam",
 		"from:sam 🔥",
 	])("does not drop a non-tokenizing timeline search: %j", (search) => {
-		setupTempHome();
 		const db = getNativeDb();
 		const query = { resource: "home" as const, search, limit: 100 };
 		expect(listTimelineItems({ resource: "home" })).not.toHaveLength(0);
@@ -616,7 +569,6 @@ describe("query models", () => {
 	it.each([undefined, "", "   "])(
 		"keeps absent or blank search %j unfiltered",
 		(search) => {
-			setupTempHome();
 			expect(listTimelineItems({ resource: "home", search })).toEqual(
 				listTimelineItems({ resource: "home" }),
 			);
@@ -634,7 +586,6 @@ describe("query models", () => {
 	)(
 		"does not drop explicit empty author $author with search $search",
 		({ author, search }) => {
-			setupTempHome();
 			const query = { resource: "home" as const, author, search };
 			expect(listTimelineItems(query)).toEqual([]);
 			const plan = buildTimelineItemsQuery(query);
@@ -649,7 +600,6 @@ describe("query models", () => {
 	it.each(["from:@", "from:"])(
 		"does not reinterpret an empty from selector as text: %j",
 		(search) => {
-			setupTempHome();
 			const db = getNativeDb();
 			insertTestTweet(db, {
 				id: "from_decoy",
@@ -668,7 +618,6 @@ describe("query models", () => {
 	);
 
 	it("preserves author-only search and explicit valid author precedence", () => {
-		setupTempHome();
 		getNativeDb()
 			.prepare("update profiles set handle = 'alice' where handle = 'sam'")
 			.run();
@@ -693,8 +642,6 @@ describe("query models", () => {
 	});
 
 	it("filters timeline items by account, search, and replied state", () => {
-		setupTempHome();
-
 		const items = listTimelineItems({
 			resource: "home",
 			account: "acct_studio",
@@ -708,7 +655,6 @@ describe("query models", () => {
 	});
 
 	it("filters tweets by author with the from operator", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const createdAt = "2030-01-01T00:00:00.000Z";
 		insertTestTweet(db, {
@@ -729,8 +675,6 @@ describe("query models", () => {
 	});
 
 	it("combines the from operator with tweet text", () => {
-		setupTempHome();
-
 		const items = listTimelineItems({
 			resource: "home",
 			search: "local-first from:sam",
@@ -746,7 +690,6 @@ describe("query models", () => {
 		{ search: "from:@SAM", likedOnly: true },
 		{ author: "@SAM", bookmarkedOnly: true },
 	])("matches author handles across local searches: %j", (filters) => {
-		setupTempHome();
 		const items = listTimelineItems({ resource: "home", ...filters });
 		expect(items.map((item) => item.id)).toEqual(["tweet_001", "tweet_006"]);
 	});
@@ -757,7 +700,6 @@ describe("query models", () => {
 	// access must stay inside the materialized fts_matches CTE so the match
 	// scan runs exactly once.
 	it("keeps timeline search FTS scans inside the materialized match CTE", () => {
-		setupTempHome();
 		const db = getNativeDb();
 
 		// Both drive strategies: selective terms iterate the match set, dense
@@ -811,7 +753,6 @@ describe("query models", () => {
 	});
 
 	it("limits timeline membership before hydrating embedded metadata", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		for (const filters of [
 			{ account: "acct_primary" },
@@ -848,7 +789,6 @@ describe("query models", () => {
 	});
 
 	it("fills a limited timeline page past missing authors and accounts", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		db.exec("pragma foreign_keys = off");
 		try {
@@ -881,7 +821,6 @@ describe("query models", () => {
 	});
 
 	it("pins dense timeline searches to the created-time index and bounded hydration", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const plan = buildTimelineItemsQuery(
 			{ resource: "home", search: "Agents", limit: 5 },
@@ -941,7 +880,6 @@ describe("query models", () => {
 	});
 
 	it("returns identical timeline search results for both FTS drive strategies", () => {
-		setupTempHome();
 		const db = getNativeDb();
 
 		const results = [0, 1_000_000].map((ftsMatchCountHint) => {
@@ -959,7 +897,6 @@ describe("query models", () => {
 	});
 
 	it("bounds FTS match counting at the dense-strategy threshold", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		let countSql = "";
 		let countParams: Array<string | number> = [];
@@ -989,7 +926,6 @@ describe("query models", () => {
 	});
 
 	it("uses a supplied FTS match-count hint without a count query", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const preparedSql: string[] = [];
 		const hintedDb = {
@@ -1012,7 +948,6 @@ describe("query models", () => {
 	});
 
 	it("batches URL hits and misses across a timeline page and refreshes on the next read", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const stamp = "2026-01-01T00:00:00Z";
 		for (let i = 0; i < 50; i++) {
@@ -1077,7 +1012,6 @@ describe("query models", () => {
 	});
 
 	it("batches case-insensitive mention hits and misses and refreshes between reads", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const stamp = "2026-01-01T00:00:00Z";
 		for (let i = 0; i < 40; i++) {
@@ -1121,7 +1055,6 @@ describe("query models", () => {
 	});
 
 	it("hydrates repeated referenced retweets once per account", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const stamp = "2026-01-01T00:00:00Z";
 		insertTestTweet(db, {
@@ -1176,7 +1109,6 @@ describe("query models", () => {
 	});
 
 	it("batches descendant URL and mention enrichment without changing thread limits", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const stamp = "2030-01-01T00:00:00Z";
 		insertTestTweet(db, { id: "batch_root", text: "Root", createdAt: stamp });
@@ -1225,7 +1157,6 @@ describe("query models", () => {
 	});
 
 	it("batches cited tweets without changing order, visibility, or collection state", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const stamp = "2026-01-01T00:00:00Z";
 		for (const id of ["90001", "90002", "90003", "90004", "90005"]) {
@@ -1263,7 +1194,6 @@ describe("query models", () => {
 	});
 
 	it("bounds bulk tweet SQL queries across batches", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const ids = Array.from({ length: 501 }, (_, index) =>
 			String(91000 + index),
@@ -1297,7 +1227,6 @@ describe("query models", () => {
 	});
 
 	it("keeps timeline membership account-scoped for the same canonical tweet", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		db.prepare(
 			`
@@ -1365,7 +1294,6 @@ describe("query models", () => {
 	});
 
 	it("deduplicates unscoped timelines before applying the requested limit", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const accounts = Array.from({ length: 6 }, (_, index) => ({
 			id: `acct_overlap_${index}`,
@@ -1410,7 +1338,6 @@ describe("query models", () => {
 	});
 
 	it("bounds literal account listings and uses scoped membership indexes", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const recentPlan = buildTimelineItemsQuery(
 			{ resource: "home", limit: 20 },
@@ -1455,7 +1382,6 @@ describe("query models", () => {
 	});
 
 	it("caps likes and bookmarks independently before a sparse intersection", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const createdAt = "2026-07-04T12:00:00.000Z";
 		db.prepare(
@@ -1491,7 +1417,6 @@ describe("query models", () => {
 	});
 
 	it("uses match-driven membership indexes for literal FTS queries", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const cases = [
 			{
@@ -1541,7 +1466,6 @@ describe("query models", () => {
 	});
 
 	it("preserves literal-account cursor order across more than 5,000 tied tweets", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const createdAt = "2026-07-05T12:00:00.000Z";
 		db.prepare(
@@ -1593,15 +1517,12 @@ describe("query models", () => {
 	});
 
 	it("omits timeline search snippets when no query is provided", () => {
-		setupTempHome();
-
 		const items = listTimelineItems({ resource: "home", limit: 1 });
 
 		expect(items[0]).not.toHaveProperty("searchSnippet");
 	});
 
 	it("falls back when recent non-timeline tweets fill the fast window", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		db.exec(`
       delete from tweet_account_edges;
@@ -1631,7 +1552,6 @@ describe("query models", () => {
 	});
 
 	it("filters timeline items by liked and bookmarked state across collections", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		insertTestTweet(db, {
 			id: "tweet_saved_live",
@@ -1675,7 +1595,6 @@ describe("query models", () => {
 	});
 
 	it("keeps date-scoped saved timelines fast with a large collection", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		db.exec(`
       with recursive sequence(value) as (
@@ -1726,7 +1645,6 @@ describe("query models", () => {
 	});
 
 	it("paginates past a shared created_at boundary using the id cursor", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		db.exec(`
       delete from tweet_account_edges;
@@ -1781,7 +1699,6 @@ describe("query models", () => {
 	});
 
 	it("hides low-quality timeline noise for summary queries", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const qualityTweets = [
 			["tweet_low_reply", "@sam yes", "2026-03-08T13:00:00.000Z", 0, 0],
@@ -1861,7 +1778,6 @@ describe("query models", () => {
 	});
 
 	it("includes quality reasons only when requested", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const reasonTweets = [
 			[
@@ -1918,7 +1834,6 @@ describe("query models", () => {
 	});
 
 	it("preserves timestamp ties across global and account timeline reads", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const createdAt = "2035-01-01T00:00:00Z";
 		db.transaction(() => {
@@ -1956,7 +1871,6 @@ describe("query models", () => {
 	});
 
 	it("matches exhaustive selection for filtered saved pages and sparse old memberships", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		db.transaction(() => {
 			for (let i = 0; i < 5100; i++) {
@@ -2003,7 +1917,6 @@ describe("query models", () => {
 	});
 
 	it("uses chronological index order for the recent candidate window", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const query = buildTimelineItemsQuery({ resource: "home", limit: 18 });
 		const plan = db
@@ -2028,7 +1941,6 @@ describe("query models", () => {
 	});
 
 	it("hydrates rich tweet entities, media, reply context, and quote context", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		db.prepare(
 			`
@@ -2247,7 +2159,6 @@ describe("query models", () => {
 	});
 
 	it("hydrates Note Tweets across timeline and conversation contexts", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const noteTweet = (text: string) => JSON.stringify({ text, entities: {} });
 
@@ -2310,7 +2221,6 @@ describe("query models", () => {
 	});
 
 	it("returns an archived tweet conversation from the root", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const insertTweet = db.prepare(`
 			insert into tweets (
@@ -2351,7 +2261,6 @@ describe("query models", () => {
 	});
 
 	it("traverses hidden replies to retain active descendants", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		insertTestTweet(db, {
 			id: "hidden_thread_root",
@@ -2386,7 +2295,6 @@ describe("query models", () => {
 	});
 
 	it("does not spend the visible result budget on broad hidden branches", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		insertTestTweet(db, {
 			id: "broad_hidden_root",
@@ -2423,7 +2331,6 @@ describe("query models", () => {
 	});
 
 	it("ignores hidden-only descendants beyond the thread depth limit", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		insertTestTweet(db, {
 			id: "hidden_depth_root",
@@ -2453,7 +2360,6 @@ describe("query models", () => {
 	});
 
 	it("retains truncation state when the first active descendant is too deep", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		insertTestTweet(db, {
 			id: "hidden_cutoff_root",
@@ -2489,7 +2395,6 @@ describe("query models", () => {
 	});
 
 	it("excludes ancestors and descendants cached only for another account", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		insertTestTweet(db, {
 			id: "scoped_thread_secret_parent",
@@ -2599,7 +2504,6 @@ describe("query models", () => {
 	});
 
 	it("returns deterministic bounded descendant context and signals truncation", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		insertTestTweet(db, {
 			id: "wide_thread_root",
@@ -2630,7 +2534,6 @@ describe("query models", () => {
 	});
 
 	it("drives conversation hydration from the bounded branch", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		let planDetails: string[] = [];
 		const tracedDb = {
@@ -2669,7 +2572,6 @@ describe("query models", () => {
 	});
 
 	it("terminates cyclic cached reply graphs without duplicate tweets", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		insertTestTweet(db, {
 			id: "cycle_a",
@@ -2694,7 +2596,6 @@ describe("query models", () => {
 	});
 
 	it("preserves the selected reply chain before broad thread context", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const insertTweet = db.prepare(`
 			insert into tweets (
@@ -2747,7 +2648,6 @@ describe("query models", () => {
 	});
 
 	it("keeps complete DM histories and independently mutable sender objects", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const baseline = getConversationThread("dm_001")!;
 		const insert = db.prepare(
@@ -2776,7 +2676,6 @@ describe("query models", () => {
 	});
 
 	it("reads stored Inbox scores only for current candidates", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const original = listInboxItems();
 		const candidate = original.items[0]!;
@@ -2821,8 +2720,6 @@ describe("query models", () => {
 	});
 
 	it("builds a mixed inbox with ranked mentions and dms", () => {
-		setupTempHome();
-
 		const inbox = listInboxItems({
 			kind: "mixed",
 			hideLowSignal: true,
@@ -2837,8 +2734,6 @@ describe("query models", () => {
 	});
 
 	it("returns envelope stats, archives, accounts, and transport", async () => {
-		setupTempHome();
-
 		const envelope = await getQueryEnvelope();
 
 		expect(envelope.stats).toEqual({
@@ -2857,8 +2752,6 @@ describe("query models", () => {
 	});
 
 	it("exposes the status envelope as a lazy Effect program", async () => {
-		setupTempHome();
-
 		const effect = getQueryEnvelopeEffect();
 
 		expect(mocks.findArchives).not.toHaveBeenCalled();
@@ -2872,8 +2765,6 @@ describe("query models", () => {
 	});
 
 	it("skips archive discovery for the web status envelope", async () => {
-		setupTempHome();
-
 		await expect(
 			Effect.runPromise(getQueryEnvelopeEffect({ includeArchives: false })),
 		).resolves.toMatchObject({ archives: [] });
@@ -2883,7 +2774,6 @@ describe("query models", () => {
 	});
 
 	it("counts envelope timeline stats from account edges", async () => {
-		setupTempHome();
 		const db = getNativeDb();
 		db.prepare(
 			`
@@ -2920,7 +2810,6 @@ describe("query models", () => {
 	});
 
 	it("ignores stale timeline edges when counting envelope stats", async () => {
-		setupTempHome();
 		const db = getNativeDb();
 		db.prepare(
 			`
@@ -2943,8 +2832,6 @@ describe("query models", () => {
 	});
 
 	it("hydrates selected dms inside queryResource", () => {
-		setupTempHome();
-
 		const result = queryResource("dms", {
 			replyFilter: "unreplied",
 			conversationId: "dm_003",
@@ -2957,7 +2844,6 @@ describe("query models", () => {
 	});
 
 	it("pages complete DM history across timestamp ties without changing full-thread reads", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const insert = db.prepare(
 			"insert into dm_messages(id,conversation_id,sender_profile_id,text,created_at,direction,is_replied,media_count) values (?,'dm_001','profile_me',?,'2030-01-01','outbound',0,0)",
@@ -3001,7 +2887,6 @@ describe("query models", () => {
 	});
 
 	it("separates DM lists and threads while retaining the combined contract and account scope", () => {
-		setupTempHome();
 		const combined = queryResource("dms", { account: "acct_primary" });
 		const list = queryResource("dms", {
 			account: "acct_primary",
@@ -3035,7 +2920,6 @@ describe("query models", () => {
 	});
 
 	it("hydrates selected dms with the active account filter", () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const insertConversation = db.prepare(`
       insert into dm_conversations (
@@ -3071,8 +2955,6 @@ describe("query models", () => {
 	});
 
 	it("returns a null selected conversation when dm filters empty the result set", () => {
-		setupTempHome();
-
 		const result = queryResource("dms", {
 			participant: "nobody",
 		});
@@ -3083,8 +2965,6 @@ describe("query models", () => {
 	});
 
 	it("creates posts locally and records outbound actions", async () => {
-		setupTempHome();
-
 		const result = await createPost("acct_primary", "Fresh local-first post");
 		const db = getNativeDb();
 		const action = db
@@ -3113,7 +2993,6 @@ describe("query models", () => {
 	});
 
 	it("exposes local compose writes as lazy Effect programs", async () => {
-		setupTempHome();
 		const db = getNativeDb();
 
 		const postEffect = createPostEffect("acct_primary", "Effect post");
@@ -3153,7 +3032,6 @@ describe("query models", () => {
 	});
 
 	it("rejects tweet writes when the local author profile is unavailable", async () => {
-		setupTempHome();
 		const db = getNativeDb();
 		db.prepare("delete from profiles where id = ?").run("profile_me");
 
@@ -3166,7 +3044,6 @@ describe("query models", () => {
 	});
 
 	it("does not persist tweet writes when transport fails", async () => {
-		setupTempHome();
 		const db = getNativeDb();
 		mocks.postViaXurl.mockRejectedValueOnce(new Error("post failed"));
 		mocks.replyViaXurl.mockRejectedValueOnce(new Error("reply failed"));
@@ -3211,7 +3088,6 @@ describe("query models", () => {
 	});
 
 	it("does not call xurl whoami when live writes are disabled", async () => {
-		setupTempHome();
 		process.env.BIRDCLAW_DISABLE_LIVE_WRITES = "1";
 		mocks.postViaXurl.mockResolvedValueOnce({
 			ok: false,
@@ -3231,7 +3107,6 @@ describe("query models", () => {
 	});
 
 	it("does not publish tweet writes when local persistence cannot be staged", async () => {
-		setupTempHome();
 		const db = getNativeDb();
 		db.exec("drop table tweet_actions");
 
@@ -3255,8 +3130,6 @@ describe("query models", () => {
 	});
 
 	it("creates tweet replies and flips the original item to replied", async () => {
-		setupTempHome();
-
 		const result = await createTweetReply(
 			"acct_primary",
 			"tweet_004",
@@ -3284,8 +3157,6 @@ describe("query models", () => {
 	});
 
 	it("creates dm replies and clears reply pressure on the thread", async () => {
-		setupTempHome();
-
 		const result = await createDmReply("dm_003", "Send it over.");
 		const db = getNativeDb();
 		const conversation = db
@@ -3316,7 +3187,6 @@ describe("query models", () => {
 	});
 
 	it("clears dm reply pressure when the existing timestamp is future-dated", async () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const futureAt = "2099-01-01T00:00:00.000Z";
 		db.prepare(
@@ -3339,7 +3209,6 @@ describe("query models", () => {
 	});
 
 	it("preserves newer dm sync state when it lands during live send", async () => {
-		setupTempHome();
 		const db = getNativeDb();
 		const newerInboundAt = "2099-01-01T00:00:00.000Z";
 		mocks.dmViaXurl.mockImplementationOnce(async () => {
@@ -3379,7 +3248,6 @@ describe("query models", () => {
 	});
 
 	it("does not persist dm replies when transport fails", async () => {
-		setupTempHome();
 		const db = getNativeDb();
 		mocks.dmViaXurl.mockRejectedValueOnce(new Error("dm failed"));
 
@@ -3412,7 +3280,6 @@ describe("query models", () => {
 	});
 
 	it("does not publish dm replies when local persistence cannot be staged", async () => {
-		setupTempHome();
 		const db = getNativeDb();
 		db.exec("drop table dm_fts");
 
@@ -3438,16 +3305,12 @@ describe("query models", () => {
 	});
 
 	it("rejects dm replies for missing conversations", async () => {
-		setupTempHome();
-
 		await expect(createDmReply("missing", "hello")).rejects.toThrow(
 			"Conversation not found",
 		);
 	});
 
 	it("rejects dm replies selected for a different account", async () => {
-		setupTempHome();
-
 		await expect(
 			createDmReply("dm_003", "wrong account", "acct_other"),
 		).rejects.toThrow("Conversation belongs to acct_primary, not acct_other");
