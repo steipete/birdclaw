@@ -65,10 +65,10 @@ describe("package configuration", () => {
 			node: ">=26.5.1 <27",
 		});
 		expect(packageJson.overrides).toEqual({
-			"@hono/node-server": "2.1.6",
-			hono: "4.13.16",
+			"@hono/node-server": "2.1.13",
+			hono: "4.13.27",
 			nanoid: "6.0.2",
-			"postcss-selector-parser": "6.1.5",
+			"postcss-selector-parser": "6.1.6",
 		});
 		expect(packageJson.trustedDependencies).toEqual([
 			"esbuild",
