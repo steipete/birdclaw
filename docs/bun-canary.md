@@ -49,7 +49,7 @@ Vitest runs under both runtimes. Bun needs `zod` inlined through Vitest's depend
 
 Vitest and its coverage packages are aligned and pinned to 5.1.2. This version guards the optional `child.channel.unref()` method when starting fork workers, restoring compatibility with the exact Bun canary after the 5.1.1 regression. Keep the primary Bun test lane green when updating this group.
 
-The test environment pins jsdom 30.0.1. With jsdom 30.1.1 and Vitest 5.0.1, jsdom 30.1.2 and Vitest 5.0.3, or jsdom 30.1.3 and Vitest 5.0.5, DOM workers cannot initialize under the exact Bun canary: window error handling fails the `EventTarget.addEventListener` receiver check. Keep the pin until that runtime combination passes the DOM tests.
+Keep jsdom pinned to 30.0.1. On the pinned Bun canary with Vitest 5.1.2, jsdom 30.1.3 fails the `EventTarget.addEventListener` receiver check and 31.3.0 requires the unavailable `undiciInterceptors.decompress`. Check DOM worker startup before moving this pin.
 
 Bun uses JavaScriptCore, so the primary Bun coverage gate uses Istanbul. The same suite reports 79.08% Istanbul branch coverage versus 80.20% under Node/V8 because the providers count generated/default branches differently. Birdclaw keeps the original 80% Node/V8 branch gate and an explicit 79% Bun/Istanbul gate rather than disguising the provider change; line, statement, and function thresholds remain 85%. Coverage runs get a 30-second per-test ceiling for instrumentation overhead, while ordinary tests retain the tighter 10-second ceiling.
 
