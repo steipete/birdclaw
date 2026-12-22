@@ -364,11 +364,12 @@ export function registerCoreCommands({
 			print(result, asJson());
 		});
 	importCommand
-		.command("x-json [file]")
+		.command("x-json")
+		.argument("[file]", "Input file or - for stdin", "-")
 		.description(
 			"Import offline X API v2 tweet JSON or JSONL from a file or stdin",
 		)
-		.action(async (file = "-") => {
+		.action(async (file: string) => {
 			const db = getNativeDb({ seedDemoData: false });
 			const result = await importXJsonFromPath(db, file);
 			await autoSyncAfterWrite();

@@ -49,10 +49,10 @@ Import tweet payloads already saved as X API v2 responses (`XurlTweetsResponse`)
 
 ```bash
 birdclaw import x-json ./exports/tweets.jsonl --json
-birdclaw import x-json --json < tweets.jsonl
+cat tweets.jsonl | birdclaw import x-json - --json
 ```
 
-Omit the file to read stdin. To pass the stdin marker explicitly, use `birdclaw import x-json --json -- -`.
+Omit the file or pass `-` to read stdin. Use `--` before a filename starting with a dash, for example `birdclaw import x-json --json -- -tweets.jsonl`.
 
 The import path itself does not call X or FxTwitter. Like other data-changing commands, a successful import still runs backup auto-sync when that preference is enabled, which can reconcile Git history and push your configured backup remote. For a strictly offline run with auto-sync disabled for one process:
 

@@ -30,7 +30,10 @@ function checkArguments(command: Command, args: string[]) {
 			helpFlag = true;
 			continue;
 		}
-		if (!literal && token.startsWith("-")) {
+		const arg = command.registeredArguments[position];
+		// A bare "-" is a stdin marker only where the operand defaults to stdin.
+		const stdin = token === "-" && arg?.defaultValue === "-";
+		if (!literal && !stdin && token.startsWith("-")) {
 			const [flag] = token.split("=", 1);
 			const option = options.find((o) => o.long === flag || o.short === token);
 			const inline = token !== flag;
@@ -77,7 +80,6 @@ function checkArguments(command: Command, args: string[]) {
 		if (helpCommand) {
 			problem ??= "Unknown help topic. Run birdclaw --help to list commands.";
 		}
-		const arg = command.registeredArguments[position];
 		if (!token.trim()) {
 			problem ??= `${arg?.name() ?? "command"} needs a value. Supply a nonblank argument.`;
 		}
