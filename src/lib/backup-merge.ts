@@ -145,6 +145,9 @@ export function mergeBackupRows(
 			rows = prepared.rows;
 			plans = prepared.legacyProfileMergePlans;
 		}
+		// Large FTS batches replace the entire batch. Compare existing text
+		// instead when a merge is likely to encounter already indexed rows.
+		const batchLimit = mode === "merge" && merge.searchKind ? 2048 : 4096;
 		let batch: JsonRecord[] = [];
 		let size = 0;
 		function flush() {
@@ -179,7 +182,7 @@ export function mergeBackupRows(
 			batch.push(row);
 			for (const field of Object.values(row))
 				if (typeof field === "string") size += field.length;
-			if (batch.length >= 4096 || size >= 2 * 1024 * 1024) flush();
+			if (batch.length >= batchLimit || size >= 2 * 1024 * 1024) flush();
 		}
 		flush();
 	}

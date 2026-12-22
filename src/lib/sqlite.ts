@@ -129,6 +129,12 @@ export class NativeSqliteDatabase {
 		});
 	}
 
+	get readOnly() {
+		return (
+			this.options.readonly || this.pragma("query_only", { simple: true }) === 1
+		);
+	}
+
 	close(): void {
 		if (!this.db.isOpen) {
 			return;

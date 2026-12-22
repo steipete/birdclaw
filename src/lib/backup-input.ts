@@ -61,6 +61,7 @@ export function validateBackupFileEffect(
 	repoPath: string,
 	relative: string,
 	joins: ReturnType<typeof createBackupLayoutValidator> | undefined,
+	revisions?: { connected: boolean },
 ) {
 	return Effect.gen(function* () {
 		const filePath = yield* trySync(() =>
@@ -72,6 +73,9 @@ export function validateBackupFileEffect(
 			const layout = joins
 				? parseBackupLayoutPath(logicalBackupShardPath(relative))
 				: undefined;
+			const inspect =
+				revisions &&
+				logicalBackupShardPath(relative) === "data/tweet_revisions.jsonl";
 			const hash = createHash("sha256");
 			let rows = 0;
 			const bytes = await scanLines(
@@ -82,6 +86,8 @@ export function validateBackupFileEffect(
 					try {
 						const row = JSON.parse(line) as BackupJsonRecord;
 						if (layout) joins?.add(layout, row);
+						if (inspect && row.root_tweet_id !== row.revision_id)
+							revisions.connected = true;
 					} catch (error) {
 						if (errors.length < 20)
 							errors.push(`${relative}:${rows}: ${toError(error).message}`);
@@ -101,6 +107,7 @@ export function stageBackupImportEffect(
 	scratch: Database,
 	repoPath: string,
 	manifest: BackupManifest,
+	previous?: BackupManifest,
 ) {
 	return Effect.gen(function* () {
 		const joins = yield* trySync(() => createBackupLayoutValidator(scratch));
@@ -109,11 +116,27 @@ export function stageBackupImportEffect(
 				create index input_order on input(name)`);
 			return scratch.prepare("insert into input values(?,?,?)");
 		});
-		for (const relative of manifest.files.map((file) => file.path).sort()) {
+		const applied = new Map(
+			previous?.files.map((file) => [file.path, file.sha256]),
+		);
+		let partial = false;
+		for (const { path: relative, sha256 } of [...manifest.files].sort((a, b) =>
+			a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
+		)) {
 			if (!relative.startsWith("data/")) continue;
 			const { codec, layout } = yield* trySync(() =>
 				backupShardForPath(relative, manifest.schemaVersion),
 			);
+			// Singleton revisions only fill missing payloads and advance timestamps.
+			// Never omit members of a graph or either half of a schema 9 join.
+			if (
+				manifest.schemaVersion === 8 &&
+				applied.get(relative) === sha256 &&
+				(codec.name === "tweet_revisions" || codec.name === "fxtwitter_fetches")
+			) {
+				partial = true;
+				continue;
+			}
 			const filePath = yield* trySync(() =>
 				resolveBackupFilePath(repoPath, relative),
 			);
@@ -128,6 +151,7 @@ export function stageBackupImportEffect(
 			);
 		}
 		yield* trySync(joins.finish);
+		return partial;
 	});
 }
 

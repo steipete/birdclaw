@@ -99,9 +99,13 @@ What `sync` does:
 
 1. clones / configures the backup Git repo if needed
 2. pulls the backup repo before reading
-3. merge-imports remote backup rows into local SQLite
+3. merge-imports remote backup rows into local SQLite if the validated generation differs from the one this database last applied
 4. exports the local union back into deterministic text shards
 5. commits and pushes the backup repo
+
+A successful push or validated import records the manifest in the local database. Sync still checks the checkout, validates the backup, exports local changes and pushes when the schema 8 hash matches. If publication stops before the database records success, the next normal sync runs the full merge. Push-only retries still use their separate receipt.
+
+For a changed schema 8 backup, sync can skip identical shards of immutable fetch records and singleton tweet revisions. Revision chains or edges require the complete input. Mutable rows, profile references and schema 9 observation joins use the full merge rules. Identical merged values avoid unnecessary SQLite updates.
 
 Git operations are rooted at the configured `repoPath`. If that directory sits inside another worktree, Birdclaw initializes or uses a separate repository there instead of staging backup files into the enclosing project.
 

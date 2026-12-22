@@ -5,6 +5,13 @@ import {
 	withBackupScratch,
 	validateBackupFileEffect,
 } from "./backup-input";
+import {
+	appliedBackup,
+	BackupStateChanged,
+	beginPublication,
+	forgetAppliedBackup,
+	rememberImport,
+} from "./backup-sync-state";
 import { mergeBackupRows } from "./backup-merge";
 import {
 	syncDirectory,
@@ -702,7 +709,10 @@ function assertBackupCheckoutCleanEffect(repoPath: string) {
 	});
 }
 
-function assertCurrentManifestValidEffect(repoPath: string) {
+function assertCurrentManifestValidEffect(
+	repoPath: string,
+	revisions?: { connected: boolean },
+) {
 	return Effect.gen(function* () {
 		if (
 			!(yield* trySync(() => existsSync(path.join(repoPath, MANIFEST_PATH))))
@@ -710,7 +720,7 @@ function assertCurrentManifestValidEffect(repoPath: string) {
 			yield* assertManagedDataInventoryEffect(repoPath);
 			return undefined;
 		}
-		const validation = yield* validateBackupEffect(repoPath);
+		const validation = yield* validateBackupEffect(repoPath, revisions);
 		if (!validation.ok) {
 			return yield* Effect.fail(
 				new Error(
@@ -718,7 +728,6 @@ function assertCurrentManifestValidEffect(repoPath: string) {
 				),
 			);
 		}
-		yield* assertManagedDataInventoryEffect(repoPath);
 		return validation;
 	});
 }
@@ -2816,6 +2825,7 @@ export interface BackupExportOptions {
 }
 
 interface BackupExportUnlockedOptions extends BackupExportOptions {
+	expectedHash?: string;
 	generatedCommitForPushReceipt?: string;
 	pushError?: BackupGitCommandError;
 }
@@ -2828,6 +2838,7 @@ function exportBackupUnlockedEffect({
 	message = "archive: update birdclaw backup",
 	validate = true,
 	maxShardBytes,
+	expectedHash,
 	generatedCommitForPushReceipt,
 	pushError,
 }: BackupExportUnlockedOptions): Effect.Effect<BackupExportResult, unknown> {
@@ -2895,11 +2906,15 @@ function exportBackupUnlockedEffect({
 			yield* ensureBackupReadmeEffect(stagingPath);
 			yield* tryPromise(() => durableMkdir(path.join(stagingPath, DATA_DIR)));
 
+			const marker = push
+				? yield* trySync(() => beginPublication(database, expectedHash))
+				: undefined;
 			const files = yield* writeBackupShardsEffect(
 				database,
 				stagingPath,
 				maxBytes,
 			);
+			yield* trySync(() => marker?.checkSnapshot());
 
 			const counts = yield* trySync(() => countBackupFiles(files));
 			const backupHash = yield* trySync(() => computeBackupHash(files));
@@ -2962,6 +2977,7 @@ function exportBackupUnlockedEffect({
 						: generatedCommitForPushReceipt,
 					pushError,
 				);
+				yield* trySync(() => marker?.published(manifest));
 			}
 			const git =
 				commit || push
@@ -3065,19 +3081,26 @@ function readManifestEffect(
 	});
 }
 
-function importBackupUnlockedEffect({
-	repoPath,
-	db: providedDb,
-	validate = true,
-	mode = "merge",
-}: BackupImportOptions): Effect.Effect<BackupImportResult, unknown> {
+function importBackupUnlockedEffect(
+	{
+		repoPath,
+		db: providedDb,
+		validate = true,
+		mode = "merge",
+	}: BackupImportOptions,
+	checked?: BackupValidationResult,
+	previous?: BackupManifest,
+): Effect.Effect<BackupImportResult, unknown> {
 	return Effect.gen(function* () {
 		const resolvedRepoPath = yield* trySync(() => path.resolve(repoPath));
 		const manifest = yield* readManifestEffect(resolvedRepoPath);
 		const validation = validate
-			? yield* validateBackupEffect(resolvedRepoPath)
+			? (checked ?? (yield* validateBackupEffect(resolvedRepoPath)))
 			: undefined;
-		if (validation && !validation.ok) {
+		if (
+			validation &&
+			(!validation.ok || validation.backupHash !== manifest.backupHash)
+		) {
 			return yield* Effect.fail(
 				new Error(`Backup validation failed: ${validation.errors.join("; ")}`),
 			);
@@ -3085,14 +3108,24 @@ function importBackupUnlockedEffect({
 
 		const db = yield* withBackupScratch((scratch) =>
 			Effect.gen(function* () {
-				yield* stageBackupImportEffect(scratch, resolvedRepoPath, manifest);
+				const partial = yield* stageBackupImportEffect(
+					scratch,
+					resolvedRepoPath,
+					manifest,
+					previous,
+				);
 				const database =
 					providedDb ?? (yield* trySync(() => openBackupDatabase()));
-				yield* databaseWriteEffect(
-					(writeDb) =>
-						mergeBackupRows(writeDb, scratch, manifest.schemaVersion, mode),
-					database,
-				);
+				yield* databaseWriteEffect((writeDb) => {
+					if (
+						partial &&
+						appliedBackup(writeDb)?.backupHash !== previous?.backupHash
+					)
+						throw new BackupStateChanged();
+					mergeBackupRows(writeDb, scratch, manifest.schemaVersion, mode);
+					if (validation) rememberImport(writeDb, manifest);
+					else forgetAppliedBackup(writeDb);
+				}, database);
 				return database;
 			}),
 		);
@@ -3118,11 +3151,14 @@ export function importBackupEffect(
 	return withBackupRepositoryLockEffect(options.repoPath, (resolvedRepoPath) =>
 		Effect.gen(function* () {
 			yield* assertBackupCheckoutCleanEffect(resolvedRepoPath);
-			yield* assertCurrentManifestValidEffect(resolvedRepoPath);
-			return yield* importBackupUnlockedEffect({
-				...options,
-				repoPath: resolvedRepoPath,
-			});
+			const checked = yield* assertCurrentManifestValidEffect(resolvedRepoPath);
+			return yield* importBackupUnlockedEffect(
+				{
+					...options,
+					repoPath: resolvedRepoPath,
+				},
+				checked,
+			);
 		}),
 	);
 }
@@ -3207,13 +3243,16 @@ function syncBackupUnlockedEffect({
 			message,
 		});
 		yield* assertBackupCheckoutCleanEffect(resolvedRepoPath);
-		yield* assertCurrentManifestValidEffect(resolvedRepoPath);
 		const history = yield* reconcileBackupGitHistoryEffect(
 			resolvedRepoPath,
 			true,
 		);
-		yield* readPreviousManifestEffect(resolvedRepoPath, true);
-		yield* assertCurrentManifestValidEffect(resolvedRepoPath);
+		const manifest = yield* readPreviousManifestEffect(resolvedRepoPath, true);
+		const revisions = { connected: false };
+		const checked = yield* assertCurrentManifestValidEffect(
+			resolvedRepoPath,
+			revisions,
+		);
 		if (history.pushOnly) {
 			if (!history.pendingPush) {
 				return yield* Effect.fail(
@@ -3237,26 +3276,47 @@ function syncBackupUnlockedEffect({
 			};
 		}
 		const database = db ?? (yield* trySync(() => openBackupDatabase()));
-		const manifestExists = yield* trySync(() =>
-			existsSync(path.join(resolvedRepoPath, MANIFEST_PATH)),
+		const previous = yield* trySync(() => appliedBackup(database));
+		const unchanged =
+			previous &&
+			manifest?.schemaVersion === previous.schemaVersion &&
+			checked?.backupHash === previous.backupHash;
+		const merge = (applied?: BackupManifest) =>
+			importBackupUnlockedEffect(
+				{ repoPath: resolvedRepoPath, db: database, mode: "merge" },
+				checked,
+				revisions.connected || checked?.counts.tweet_revision_edges
+					? undefined
+					: applied,
+			);
+		const publish = () =>
+			exportBackupUnlockedEffect({
+				repoPath: resolvedRepoPath,
+				db: database,
+				expectedHash: checked?.backupHash,
+				commit: true,
+				push: true,
+				message,
+				generatedCommitForPushReceipt:
+					history.retryGeneration ?? initialization.adoptedCommit,
+				pushError: initialization.pushError,
+			});
+		function sync(full: boolean) {
+			return Effect.gen(function* () {
+				const importResult =
+					manifest && (full || !unchanged)
+						? yield* merge(full ? undefined : previous)
+						: undefined;
+				const exportResult = yield* publish();
+				return { importResult, exportResult };
+			});
+		}
+		const { importResult, exportResult } = yield* sync(false).pipe(
+			Effect.catchIf(
+				(error) => error instanceof BackupStateChanged,
+				() => sync(true),
+			),
 		);
-		const importResult = manifestExists
-			? yield* importBackupUnlockedEffect({
-					repoPath: resolvedRepoPath,
-					db: database,
-					mode: "merge",
-				})
-			: undefined;
-		const exportResult = yield* exportBackupUnlockedEffect({
-			repoPath: resolvedRepoPath,
-			db: database,
-			commit: true,
-			push: true,
-			message,
-			generatedCommitForPushReceipt:
-				history.retryGeneration ?? initialization.adoptedCommit,
-			pushError: initialization.pushError,
-		});
 
 		return {
 			ok: true as const,
@@ -3790,6 +3850,7 @@ export function maybeAutoSyncBackup(
 
 export function validateBackupEffect(
 	repoPath: string,
+	revisions?: { connected: boolean },
 ): Effect.Effect<BackupValidationResult, unknown> {
 	return Effect.gen(function* () {
 		const resolvedRepoPath = yield* trySync(() => path.resolve(repoPath));
@@ -3819,7 +3880,12 @@ export function validateBackupEffect(
 			Effect.forEach(
 				manifest.files,
 				(expected) =>
-					validateBackupFileEffect(resolvedRepoPath, expected.path, joins).pipe(
+					validateBackupFileEffect(
+						resolvedRepoPath,
+						expected.path,
+						joins,
+						revisions,
+					).pipe(
 						Effect.catchAll((error) =>
 							Effect.succeed({
 								file: undefined,
