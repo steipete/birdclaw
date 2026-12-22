@@ -31,15 +31,13 @@ Most `sync *` commands accept:
 
 - `--mode auto|xurl|bird` — transport selection; `auto` uses `transport.preferred` from config, or the command's usual order, and falls back when possible
 - `--limit <n>` — page size in `xurl` mode, total in single-page modes
-- `--all` — keep paginating until the retrievable window is exhausted
-- `--max-pages <n>` — cap a paged scan; implies `--all`
+- `--all` — keep paginating through likes, bookmarks or mention threads
+- `--max-pages <n>` — cap a paged scan. On likes and bookmarks this also enables pagination
 - `--pagination-token <token>` — on `sync likes` and `sync bookmarks` in `xurl` mode, resume from a previous response's `payload.meta.next_token`
 - `--early-stop` — on `sync likes` and `sync bookmarks`, stop paging once a fetched page is 100% already local (dedupe saturation); without `--all` or `--max-pages`, caps at 10 pages
 - `--refresh` — bypass the cache and force a live fetch
 - `--cache-ttl <seconds>` — tune freshness without forcing a full refresh
-- `--since <cursor-or-id>` — resume from a known cursor or tweet ID
-- `--transport <kind>` — alias for `--mode` on some subcommands
-- `--dry-run` — read but do not write
+- `--since-id <id>` — fetch authored tweets or mentions newer than this tweet ID
 - `--json` — stable machine-readable output
 
 `sync authored` is intentionally narrower: `--mode auto|bird|xurl`, `--limit`, `--max-pages`, `--since-id`, `--until-id`, `--account`, and `--json`.
@@ -211,14 +209,15 @@ The first two commands are dry runs. Live fetches require `--yes`; pass `--refre
 
 After the first run, `birdclaw graph events` shows the diff log and `birdclaw graph mutuals` lists current mutuals.
 
-## sync all
+## Sync multiple collections
+
+Use [`jobs sync-account`](jobs.md#jobs-sync-account) to refresh selected collections together. This example requests at most one page each for the home timeline and bookmarks through xurl. It can spend X API credits.
 
 ```bash
-birdclaw sync all --transport xurl
-birdclaw sync all --transport auto
+birdclaw jobs sync-account --steps timeline,bookmarks --mode xurl --limit 100 --max-pages 1 --json
 ```
 
-`sync all` runs every individual sync in a sane order (likes → bookmarks → timeline → mention-threads → followers → following). It is resumable and rate-limit-aware: if Twitter slows you down, it persists the cursor and exits with code `5` (partial sync) so a scheduler can retry.
+Check the result for each step before retrying. Refresh [followers and following](#sync-followers-following) separately. Both commands preview the work until you pass `--yes`.
 
 ## DMs sync
 
@@ -254,7 +253,9 @@ This is what lets `birdclaw mentions export --mode xurl` mirror the `xurl mentio
 ## Exit codes
 
 - `0` — success
-- `4` — transport unavailable (e.g. `xurl` not installed and `--mode xurl`)
-- `5` — partial sync; resume with `--since <cursor>` or just re-run
+- `1` — sync failed, including a missing xurl executable for timeline or bookmarks
+- `2` — CLI usage error, such as an unknown flag
+- `4` — authored sync could not use the selected transport or resolve its account
+- `5` — partial sync. Check the command's result for continuation details. For a saved mentions scan, use `sync mentions --resume`
 
 See also: [CLI reference for sync](cli.md#sync) for the canonical flag list.

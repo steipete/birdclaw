@@ -24,7 +24,7 @@ birdclaw auth status --json
 birdclaw db stats --json
 ```
 
-`init` creates `~/.birdclaw/`, opens an empty SQLite database, and writes a default config when none exists. To explore immediately with no archive, credentials, or network access, use the self-contained demo instead:
+`init` creates `~/.birdclaw/` and initializes SQLite. Birdclaw uses built-in defaults until you create a [config file](configuration.md#config-file) or save a preference. To explore immediately with no archive, credentials, or network access, use the self-contained demo instead:
 
 ```bash
 birdclaw init --demo

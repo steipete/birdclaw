@@ -74,7 +74,7 @@ The Playwright test home is `.playwright-home` in the repo, which is why CI neve
 
 ### `accounts.default`
 
-Set a Birdclaw account username (with or without `@`) or stored account ID. Commands with an `--account` option use this value when the flag is omitted. An explicit `--account` always wins.
+Set a Birdclaw account username (with or without `@`) or stored account ID. Commands with an `--account` option use this value when the flag is omitted. An explicit `--account` always wins. If a shell variable expands to an empty or whitespace-only value, the CLI stops before reading or syncing the account.
 
 Selection is per operation. Birdclaw resolves the existing account row, routes xurl through that username for the command, then restores the process environment. It never creates an account, changes the database default, or binds a live credential to stored data.
 
@@ -222,17 +222,16 @@ use appropriate operating-system isolation and read-scoped credentials there.
 An independent updater should prepare a new archive outside the read-only server
 and restart the server against the updated database.
 
-### Dry runs
+### Blocking live writes
 
-For dry runs, demos, or development against a fresh archive:
+To block live writes during local development, set the environment variable before starting Birdclaw.
 
 ```bash
 export BIRDCLAW_DISABLE_LIVE_WRITES=1
-birdclaw compose post "this will not actually post"
-birdclaw blocks add @someone --account acct_primary
+birdclaw serve
 ```
 
-Both commands record the intent locally where applicable but skip every transport call. Tests and CI rely on this exact mechanism.
+Compose commands fail with `live writes disabled` when they reach the transport. This setting still permits live reads and local database changes. Use [read-only archive mode](#read-only-archive-deployments) to serve a fixed snapshot.
 
 ### CLI timing diagnostics
 

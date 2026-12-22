@@ -72,8 +72,7 @@ function selectOperationAccount(
 	const current = command.getOptionValue("account");
 	const explicit =
 		source === "cli" && typeof current === "string" ? current : undefined;
-	const configSelector = getDefaultAccountSelector();
-	const selector = explicit || configSelector;
+	const selector = explicit ?? getDefaultAccountSelector();
 	if (!selector) return undefined;
 
 	const account = resolveOperationAccount(selector);
@@ -95,8 +94,25 @@ export function resetOperationAccountSelection() {
 	previousXurlUsername = undefined;
 }
 
+const scopeFlags = new Set([
+	"--account",
+	"--list",
+	"--list-id",
+	"--participant",
+]);
+
 export function configureOperationAccountSelection(program: Command) {
 	program.hook("preAction", (_root, actionCommand) => {
+		// An empty shell variable must not widen a read or select a default account.
+		for (const option of actionCommand.options) {
+			if (!option.long || !scopeFlags.has(option.long)) continue;
+			const value: unknown = actionCommand.getOptionValue(
+				option.attributeName(),
+			);
+			if (typeof value === "string" && !value.trim()) {
+				throw new CliInputError(`${option.long} must not be empty`);
+			}
+		}
 		const account = selectOperationAccount(actionCommand);
 		if (!account) return;
 		previousXurlUsername ??= {

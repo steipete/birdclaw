@@ -2,6 +2,9 @@
 
 ## 0.19.3 - Unreleased
 
+- Reject blank `--account`, `--list`, `--list-id`, and `--participant` values before they can broaden a search or run a sync against the configured default.
+- Correct the sync, search and compose guides, including the multi-collection job and the behavior of disabled live writes.
+
 ## 0.19.2 - 2026-12-22
 
 **Highlights:** Repeat `backup sync` took 39 s, down from 114 s, on a synthetic 3.1 GB archive using Node 26 and a local Git remote (#285).

@@ -746,6 +746,29 @@ describe("cli", () => {
 		vi.clearAllMocks();
 	});
 
+	it("keeps sync guide examples aligned with the registered commands", async () => {
+		const { program } = await loadCli();
+		const guide = readFileSync("docs/sync.md", "utf8");
+		const examples = [
+			...guide.matchAll(/^birdclaw (sync|jobs) ([\w-]+)(.*)$/gm),
+		];
+		expect(examples.length).toBeGreaterThan(0);
+		const unsupported: string[] = [];
+		for (const [line, group, name, args] of examples) {
+			const parent = program.commands.find((c) => c.name() === group);
+			const command = parent?.commands.find((c) => c.name() === name);
+			const options = [...program.options, ...(command?.options ?? [])];
+			const flags = args.match(/--[\w-]+/g) ?? [];
+			if (
+				!command ||
+				flags.some((flag) => !options.some((o) => o.long === flag))
+			) {
+				unsupported.push(line);
+			}
+		}
+		expect(unsupported).toEqual([]);
+	});
+
 	it("prints init, auth status, archive results, and db stats as json", async () => {
 		const { runCli } = await loadCli();
 
@@ -4139,6 +4162,44 @@ describe("cli", () => {
 			limit: 7,
 		});
 	});
+
+	it.each([
+		{ args: ["dms", "list", "--account", ""], flag: "--account" },
+		{
+			args: ["sync", "bookmarks", "--account="],
+			flag: "--account",
+			configured: "acct_primary",
+		},
+		{ args: ["search", "tweets", "--list", ""], flag: "--list" },
+		{ args: ["search", "tweets", "--list-id="], flag: "--list-id" },
+		{
+			args: ["search", "dms", "needle", "--participant", "  "],
+			flag: "--participant",
+		},
+	])(
+		"rejects blank selectors before dispatching $args",
+		async ({ args, flag, configured }) => {
+			getDefaultAccountSelectorMock.mockReturnValue(configured);
+			const error = vi.spyOn(console, "error").mockImplementation(() => {});
+			try {
+				const { runCliMain } = await loadCli();
+				await runCliMain(["node", "birdclaw", ...args, "--json"]);
+				expect(process.exitCode).toBe(1);
+				expect(error).toHaveBeenCalledWith(
+					JSON.stringify({ error: `${flag} must not be empty` }),
+				);
+				expect(consoleLogMock).not.toHaveBeenCalled();
+				expect(resolveOperationAccountMock).not.toHaveBeenCalled();
+				expect(maybeAutoUpdateBackupMock).not.toHaveBeenCalled();
+				expect(syncTimelineCollectionMock).not.toHaveBeenCalled();
+				expect(listDmConversationsMock).not.toHaveBeenCalled();
+				expect(listTimelineItemsMock).not.toHaveBeenCalled();
+			} finally {
+				error.mockRestore();
+				process.exitCode = 0;
+			}
+		},
+	);
 
 	it("applies the config account default and restores xurl selection", async () => {
 		getDefaultAccountSelectorMock.mockReturnValue("@steipete");
