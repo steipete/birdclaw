@@ -1,4 +1,5 @@
 import { parseBackupLayoutPath, partitionedBackupTable } from "./backup-layout";
+import { mergedProfileObservation } from "./profile-history";
 import { safeHttpUrl } from "./url-safety";
 
 export type BackupJsonValue =
@@ -325,7 +326,7 @@ const definitions = {
 		columns: {
 			profile_id: null,
 			snapshot_hash: null,
-			observed_at: minimum,
+			observed_at: mergedProfileObservation,
 			last_seen_at: maximum,
 			source: `case
           when excluded.last_seen_at > profile_snapshots.last_seen_at

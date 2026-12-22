@@ -58,6 +58,13 @@ function toSnapshot(row: Record<string, unknown>): ProfileSnapshot {
 	};
 }
 
+// Alias-only history uses the epoch for unknown time. It must not move a
+// real observation backwards when identical snapshots meet after rekeying.
+export const mergedProfileObservation = `case
+	when excluded.source = 'affiliation_merge' then profile_snapshots.observed_at
+	when profile_snapshots.source = 'affiliation_merge' then excluded.observed_at
+	else min(profile_snapshots.observed_at, excluded.observed_at) end`;
+
 export function recordProfileSnapshot(
 	db: Database,
 	profileId: string,
@@ -107,7 +114,7 @@ export function recordProfileSnapshot(
       following_count, affiliations_json, raw_json
     ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     on conflict(profile_id, snapshot_hash) do update set
-      observed_at = min(profile_snapshots.observed_at, excluded.observed_at),
+      observed_at = ${mergedProfileObservation},
       last_seen_at = max(profile_snapshots.last_seen_at, excluded.last_seen_at),
       source = case when excluded.last_seen_at >= profile_snapshots.last_seen_at then excluded.source else profile_snapshots.source end,
       raw_json = case when excluded.last_seen_at >= profile_snapshots.last_seen_at then excluded.raw_json else profile_snapshots.raw_json end
@@ -222,7 +229,7 @@ export function rekeyProfileSnapshots(
 			following_count, affiliations_json, raw_json
 		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		on conflict(profile_id, snapshot_hash) do update set
-			observed_at = min(profile_snapshots.observed_at, excluded.observed_at),
+			observed_at = ${mergedProfileObservation},
 			last_seen_at = max(profile_snapshots.last_seen_at, excluded.last_seen_at),
 			source = case
 				when excluded.last_seen_at > profile_snapshots.last_seen_at

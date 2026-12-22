@@ -2,6 +2,7 @@
 
 ## 0.19.2 - Unreleased
 
+- Preserve a member’s previous affiliation label when two organization aliases merge (#284).
 - Speed up daily `backup sync` by skipping an already applied backup and avoiding redundant writes while still publishing local changes.
 
 ## 0.19.1 - 2026-12-21

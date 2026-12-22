@@ -270,6 +270,7 @@ function liveProfileStateLastSeenAt(
 			`select max(last_seen_at) as last_seen_at
 			 from profile_snapshots
 			 where profile_id = ?
+			   and source <> 'affiliation_merge'
 			   and handle = ?
 			   and display_name = ?
 			   and bio = ?
@@ -304,6 +305,7 @@ function indexImportedProfileSnapshotRecency(
 		on conflict do update set seen=max(seen,excluded.seen)`);
 	for (const row of rows) {
 		if (
+			row.source !== "affiliation_merge" &&
 			typeof row.profile_id === "string" &&
 			typeof row.last_seen_at === "string"
 		)
@@ -904,6 +906,29 @@ function mergeProfileAffiliations(
 			 where subject_profile_id = ? or organization_profile_id = ?`,
 		)
 		.all(oldProfileId, oldProfileId) as Array<Record<string, unknown>>;
+	// Once both edges share a key the upsert retains only the newer label.
+	// Preserve the member's active labels without dating its profile at merge time.
+	const collisions = db
+		.prepare(`
+		select a.subject_profile_id from profile_affiliations a
+		join profile_affiliations b using(subject_profile_id)
+		where a.organization_profile_id=? and b.organization_profile_id=?
+		  and a.subject_profile_id not in (?,?) and a.is_active=1 and b.is_active=1
+		  and nullif(a.label,'') <> nullif(b.label,'')
+	`)
+		.iterate(
+			oldProfileId,
+			newProfileId,
+			oldProfileId,
+			newProfileId,
+		) as Iterable<{ subject_profile_id: string }>;
+	for (const { subject_profile_id } of collisions)
+		recordProfileSnapshot(
+			db,
+			subject_profile_id,
+			"affiliation_merge",
+			new Date(0).toISOString(),
+		);
 	const affectedSubjects = new Set<string>();
 	for (const row of rows) {
 		affectedSubjects.add(
