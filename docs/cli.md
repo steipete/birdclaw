@@ -220,7 +220,7 @@ birdclaw backup export --repo ~/Projects/birdclaw-store --commit --push
 
 - clones/configures the backup Git repo when needed
 - pulls the backup repo before reading
-- skips the merge when the validated schema 8 backup matches the last generation this database applied, otherwise merges remote rows into local SQLite
+- skips the merge when the validated schema 8 or 9 backup matches the last generation this database applied, otherwise merges remote rows into local SQLite
 - exports the local union back into deterministic text shards
 - commits and pushes the backup repo
 
@@ -230,20 +230,20 @@ birdclaw backup sync --repo ~/Projects/backup-birdclaw --remote https://github.c
 
 Set [`backup.readOnly`](backup.md#pull-only-replicas) to keep a replica pull-only. It can import backups and export a separate local copy. Explicit sync, all pushes and exports to its configured checkout are disabled.
 
-Schema 8 export paths:
+Schema 9 export paths include the following content shards. See [Backup](backup.md) for the observation files and how to join them.
 
-- tweets: `data/tweets/YYYY.jsonl`
+- tweets: `data/v9/tweets/YYYY-MM-DD.jsonl`
 - tweet provenance: `data/tweet_sources.jsonl`
 - FxTwitter fetch/completeness metadata: `data/fxtwitter/fetches.jsonl`
 - FxTwitter positive item observations: `data/fxtwitter/observations.jsonl`
-- unknown tweet dates: `data/tweets/unknown.jsonl`
-- tweet revisions: `data/tweet_revisions.jsonl`
+- unknown tweet dates: `data/v9/tweets/unknown-HH.jsonl`
+- tweet revisions: `data/v9/tweet_revisions/YYYY-MM-DD.jsonl`
 - subordinate tweet tombstones: `data/tweet_subordinate_tombstones.jsonl`
-- profiles: `data/profiles.jsonl` includes bio, follower/following counts, profile URL, location, verification type, structured URL entities, and raw profile JSON
+- profiles: `data/v9/profiles/HH.jsonl` includes bio, follower/following counts, profile URL, location, verification type, structured URL entities, and raw profile JSON
 - affiliations: `data/profile_affiliations.jsonl` includes X badge/highlighted-label organization edges
-- identity history: `data/profile_snapshots.jsonl` and `data/profile_bio_entities.jsonl` preserve profile-change states and extracted bio identity hints
-- collections: `data/collections/likes.jsonl`, `data/collections/bookmarks.jsonl`
-- DMs: `data/dms/conversations.jsonl` plus `data/dms/YYYY.jsonl`
+- identity history: `data/v9/profile_snapshots/HH.jsonl` and `data/profile_bio_entities.jsonl` preserve profile-change states and extracted bio identity hints
+- collections: `data/v9/collections/likes/YYYY-MM-DD.jsonl`, `data/v9/collections/bookmarks/YYYY-MM-DD.jsonl`
+- DMs: `data/dms/conversations.jsonl` plus `data/v9/dms/YYYY-MM-DD.jsonl`
 - moderation: `data/moderation/blocks.jsonl`, `data/moderation/mutes.jsonl`
 - no SQLite WAL/SHM, FTS shadow tables, or transient live cache rows
 

@@ -14,11 +14,14 @@ import {
 import {
 	exportBackup,
 	importBackup,
-	syncBackup,
 	getBackupDatabaseFingerprint,
 	validateBackup,
 } from "./backup";
-import { type BackupJsonRecord } from "./backup-table-codecs";
+import {
+	BACKUP_TABLE_CODECS,
+	countBackupFiles,
+	type BackupJsonRecord,
+} from "./backup-table-codecs";
 import {
 	createBackupLayoutValidator,
 	parseBackupLayoutPath,
@@ -49,89 +52,63 @@ it("restores the same portable database from schema 8 and split schema 9 fixture
 	`);
 	const expected = getBackupDatabaseFingerprint(db);
 	const legacy = h.makeTempDir();
-	const { manifest } = await exportBackup({ repoPath: legacy, db });
-	expect(manifest.schemaVersion).toBe(8);
-	const row = (file: string) =>
-		JSON.parse(
-			readFileSync(path.join(legacy, "data", file + ".jsonl"), "utf8"),
-		) as BackupJsonRecord;
-	const { like_count, ...tweet } = row("tweets/unknown");
-	const { observed_at, ...revision } = row("tweet_revisions");
-	const { updated_at, ...like } = row("collections/likes");
-	const {
-		last_seen_at,
-		updated_at: updated,
-		seen_count,
-		...edge
-	} = row("timeline_edges/home");
-	const { last_seen_at: lastSeen, ...snapshot } = row("profile_snapshots");
-	const replica = h.makeTempDir();
-	const fixture = {
-		accounts: row("accounts"),
-		"dms/conversations": row("dms/conversations"),
-		"v9/dms/2026-01-01": row("dms/2026"),
-		"v9/profiles/ce": row("profiles"),
-		"v9/profile_snapshots/ce": snapshot,
-		"v9/profile_snapshots/2026-01-01.observations": {
-			profile_id: snapshot.profile_id,
-			snapshot_hash: snapshot.snapshot_hash,
-			last_seen_at: lastSeen,
-		},
-		"v9/tweets/unknown-ea.part-0001": tweet,
-		"v9/tweets/2026-01-01.observations.part-0001": { id: tweet.id, like_count },
-		"v9/tweet_revisions/unknown-ea": revision,
-		"v9/tweet_revisions/2026-01-01.observations": {
-			revision_id: revision.revision_id,
-			observed_at,
-		},
-		"v9/collections/likes/unknown-ea": like,
-		"v9/collections/likes/2026-01-01.observations": {
-			account_id: like.account_id,
-			tweet_id: like.tweet_id,
-			kind: like.kind,
-			updated_at,
-		},
-		"v9/timeline_edges/home/unknown-ea": edge,
-		"v9/timeline_edges/home/2026-01-01.observations": {
-			account_id: edge.account_id,
-			tweet_id: edge.tweet_id,
-			kind: edge.kind,
-			last_seen_at,
-			updated_at: updated,
-			seen_count,
-		},
-	};
-	const files = Object.entries(fixture).map(([name, record]) => {
-		const relative = "data/" + name + ".jsonl";
-		const text = JSON.stringify(record) + "\n";
-		mkdirSync(path.dirname(path.join(replica, relative)), { recursive: true });
-		writeFileSync(path.join(replica, relative), text);
-		return {
-			path: relative,
-			rows: 1,
-			sha256: hash(text),
-			bytes: Buffer.byteLength(text),
-		};
+	// Reproduce the legacy fixture with one row per populated codec.
+	const legacyFiles = BACKUP_TABLE_CODECS.flatMap((codec) => {
+		const rows = db.prepare(codec.exportSql).all() as BackupJsonRecord[];
+		if (!rows.length) return [];
+		expect(rows).toHaveLength(1);
+		const relative = codec.shardPath(rows[0]!);
+		const text = JSON.stringify(rows[0]) + "\n";
+		mkdirSync(path.dirname(path.join(legacy, relative)), { recursive: true });
+		writeFileSync(path.join(legacy, relative), text);
+		return [
+			{
+				path: relative,
+				rows: 1,
+				sha256: hash(text),
+				bytes: Buffer.byteLength(text),
+			},
+		];
 	});
-	const backupHash = hash(
-		files
-			.map((f) => `${f.path}\t${f.rows}\t${f.bytes}\t${f.sha256}`)
-			.sort()
-			.join("\n"),
+	const manifest = {
+		app: "birdclaw",
+		schemaVersion: 8,
+		generatedAt: "2026-01-01T00:00:00Z",
+		counts: countBackupFiles(legacyFiles),
+		files: legacyFiles,
+		backupHash: hash(
+			legacyFiles
+				.map((f) => `${f.path}\t${f.rows}\t${f.bytes}\t${f.sha256}`)
+				.sort()
+				.join("\n"),
+		),
+	};
+	writeFileSync(path.join(legacy, "manifest.json"), JSON.stringify(manifest));
+	const replica = h.makeTempDir();
+	const first = await exportBackup({ repoPath: replica, db });
+	expect(first.manifest.schemaVersion).toBe(9);
+	const paths = first.manifest.files.map((file) => file.path);
+	expect(paths).toEqual([...paths].sort());
+	expect(first.manifest.files.map((file) => file.path)).toEqual(
+		expect.arrayContaining([
+			"data/v9/tweets/unknown-ea.jsonl",
+			"data/v9/timeline_edges/home/unknown-ea.jsonl",
+			"data/v9/collections/likes/unknown-ea.jsonl",
+			"data/v9/tweet_revisions/unknown-ea.jsonl",
+			"data/v9/profile_snapshots/ce.jsonl",
+			"data/v9/tweets/2026-01-01.observations.jsonl",
+		]),
 	);
 	const manifestPath = path.join(replica, "manifest.json");
+	const bytes = readFileSync(manifestPath);
 	writeFileSync(
 		manifestPath,
-		JSON.stringify({ ...manifest, files, backupHash }),
+		JSON.stringify({ ...first.manifest, schemaVersion: 8 }),
 	);
 	expect((await validateBackup(replica)).errors.join(" ")).toContain(
 		"does not match schema",
 	);
-	writeFileSync(
-		manifestPath,
-		JSON.stringify({ ...manifest, schemaVersion: 9, files, backupHash }),
-	);
-
+	writeFileSync(manifestPath, bytes);
 	for (const repoPath of [legacy, replica]) {
 		h.switchHome();
 		const imported = await importBackup({
@@ -140,24 +117,23 @@ it("restores the same portable database from schema 8 and split schema 9 fixture
 			mode: "replace",
 		});
 		expect(imported.fingerprint).toEqual(expected);
+		const exported = await exportBackup({ repoPath, db: h.db });
+		const repeated = await exportBackup({ repoPath, db: h.db });
+		expect(repeated.manifest).toEqual(exported.manifest);
+		expect(exported.manifest.files).toEqual(first.manifest.files);
+		expect((await validateBackup(repoPath)).ok).toBe(true);
 	}
-
-	const before = readFileSync(manifestPath);
-	await expect(exportBackup({ repoPath: replica })).rejects.toThrow(
-		"Cannot overwrite schema 9",
-	);
-	await expect(syncBackup({ repoPath: replica })).rejects.toThrow(
-		"Cannot overwrite schema 9",
-	);
-	expect(readFileSync(manifestPath)).toEqual(before);
-	const separate = await exportBackup({ repoPath: h.makeTempDir() });
-	expect(separate.manifest.schemaVersion).toBe(8);
-	expect(separate.manifest.files).toEqual(manifest.files);
+	expect(readFileSync(manifestPath)).toEqual(bytes);
+	h.switchHome();
+	expect(
+		(await importBackup({ repoPath: legacy, db: h.db, mode: "replace" }))
+			.fingerprint,
+	).toEqual(expected);
 
 	// A correct file hash and row count cannot establish that both halves exist.
 	const broken = JSON.parse(
 		readFileSync(manifestPath, "utf8"),
-	) as typeof manifest;
+	) as typeof first.manifest;
 	const missing = broken.files.find(
 		(file) =>
 			file.path.startsWith("data/v9/tweets/") &&
@@ -179,6 +155,65 @@ it("restores the same portable database from schema 8 and split schema 9 fixture
 		importBackup({ repoPath: replica, mode: "replace" }),
 	).rejects.toThrow("Missing backup observations");
 	expect(getBackupDatabaseFingerprint(h.db)).toEqual(expected);
+}, 30000);
+
+it("assigns UTC days consistently and preserves a custom backup README", async () => {
+	const h = home();
+	insertTestAccount(h.db);
+	insertTestProfile(h.db);
+	insertTestTweet(h.db, { id: "unzoned", createdAt: "2026-01-01T23:30:00" });
+	insertTestTweet(h.db, {
+		id: "offset",
+		createdAt: "2026-01-01T23:30:00-05:00",
+	});
+	insertTestTweet(h.db, { id: "date-only", createdAt: "2026-01-03" });
+	insertTestTweet(h.db, { id: "sqlite", createdAt: "2026-01-04 23:30:00" });
+	const repoPath = h.makeTempDir();
+	const readme = path.join(repoPath, "README.md");
+	writeFileSync(readme, "My backup\n");
+	await exportBackup({ repoPath, db: h.db });
+	expect(readFileSync(readme, "utf8")).toBe("My backup\n");
+	for (const [day, id] of [
+		["01", "unzoned"],
+		["02", "offset"],
+		["03", "date-only"],
+		["04", "sqlite"],
+	]) {
+		const content = readFileSync(
+			path.join(repoPath, `data/v9/tweets/2026-01-${day}.jsonl`),
+			"utf8",
+		);
+		expect(JSON.parse(content).id).toBe(id);
+	}
+});
+
+it("keeps content bytes fixed when only observations change and when a new day arrives", async () => {
+	const h = home();
+	insertTestAccount(h.db);
+	insertTestProfile(h.db);
+	insertTestTweet(h.db, { id: "old", createdAt: "2026-01-01T12:00:00Z" });
+	recordProfileSnapshot(h.db, "profile:test", "bird", "2026-01-01T12:00:00Z");
+	const repo = h.makeTempDir();
+	const first = await exportBackup({ repoPath: repo, db: h.db });
+	const bodies = new Map(
+		first.manifest.files
+			.filter((f) => !f.path.includes(".observations."))
+			.map((f) => [f.path, readFileSync(path.join(repo, f.path))]),
+	);
+	h.db.prepare("update tweets set like_count = 20 where id = 'old'").run();
+	recordProfileSnapshot(h.db, "profile:test", "bird", "2026-01-02T12:00:00Z");
+	insertTestTweet(h.db, { id: "new", createdAt: "2026-01-02T12:00:00Z" });
+	await exportBackup({ repoPath: repo, db: h.db });
+	for (const [p, bytes] of bodies)
+		expect(readFileSync(path.join(repo, p))).toEqual(bytes);
+	h.switchHome();
+	await importBackup({ repoPath: repo, db: h.db });
+	expect(
+		h.db.prepare("select like_count from tweets where id = 'old'").get(),
+	).toEqual({ like_count: 20 });
+	expect(
+		h.db.prepare("select last_seen_at from profile_snapshots").get(),
+	).toEqual({ last_seen_at: "2026-01-02T12:00:00Z" });
 }, 30000);
 
 it("rejects missing, duplicate and orphan observation records rather than losing data", () => {
@@ -207,4 +242,28 @@ it("rejects missing, duplicate and orphan observation records rather than losing
 	expect(() => check([], [observation])).toThrow("Orphan");
 	expect(() => check([body], [observation, observation])).toThrow("Duplicate");
 	expect(() => check([body, body], [observation])).toThrow("Duplicate");
+});
+
+it("sorts schema 9 content and observations by the same logical key across cursor order", async () => {
+	const h = home();
+	insertTestAccount(h.db);
+	insertTestProfile(h.db);
+	const ids = ["\uE000", "🪶", "a", 'a"b'];
+	for (const [index, id] of ids.entries()) {
+		insertTestTweet(h.db, { id, createdAt: `2026-01-01T00:00:0${index}Z` });
+	}
+	const repoPath = h.makeTempDir();
+	await exportBackup({ repoPath, db: h.db });
+	const expected = ids.map((id) => JSON.stringify([id])).sort();
+	for (const suffix of ["", ".observations"]) {
+		const content = readFileSync(
+			path.join(repoPath, `data/v9/tweets/2026-01-01${suffix}.jsonl`),
+			"utf8",
+		);
+		const keys = content
+			.trimEnd()
+			.split("\n")
+			.map((line) => JSON.stringify([JSON.parse(line).id]));
+		expect(keys).toEqual(expected);
+	}
 });

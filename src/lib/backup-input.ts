@@ -131,6 +131,7 @@ export function stageBackupImportEffect(
 			// Never omit members of a graph or either half of a schema 9 join.
 			if (
 				manifest.schemaVersion === 8 &&
+				previous?.schemaVersion === 8 &&
 				applied.get(relative) === sha256 &&
 				(codec.name === "tweet_revisions" || codec.name === "fxtwitter_fetches")
 			) {

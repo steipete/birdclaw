@@ -12,8 +12,8 @@ Database schema version 11 adds the optional Note Tweet marker column. Writable
 access migrates older databases automatically. Before serving an existing archive
 in read-only mode, prepare it with this build using `birdclaw init`; read-only
 access requires the current schema and never migrates the snapshot. Unknown
-future schema versions are rejected by read-only access. Portable backups remain
-at schema 8, as described in [Backup](backup.md#note-tweet-compatibility).
+future schema versions are rejected by read-only access. Portable backups use
+[schema 9](backup.md#migration). Upgrade all readers before exporting.
 
 birdclaw reads configuration from these layers:
 

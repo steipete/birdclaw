@@ -8,7 +8,7 @@ const key = "backup:applied:v1";
 
 export function appliedBackup(db: Database) {
 	const value = readSyncCache<BackupManifest>(key, db)?.value;
-	return value?.schemaVersion === 8 &&
+	return (value?.schemaVersion === 8 || value?.schemaVersion === 9) &&
 		typeof value.backupHash === "string" &&
 		Array.isArray(value.files) &&
 		value.files.every(

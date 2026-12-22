@@ -138,7 +138,7 @@ birdclaw --version
 birdclaw db stats --json
 ```
 
-Use the same `BIRDCLAW_HOME` as the service. Writable initialization applies migrations in order through schema 14, including Note Tweet storage (11), read indexes (12), incremental search indexes (13), and map revision counters (14). Resume all writers with 0.14.0; older writers do not maintain the new search mappings. Read-only servers require this prepared schema and never run migrations themselves. Portable backups remain at schema 8.
+Use the same `BIRDCLAW_HOME` as the service. Writable initialization applies migrations in order through schema 14, including Note Tweet storage (11), read indexes (12), incremental search indexes (13), and map revision counters (14). Resume all writers with 0.14.0; older writers do not maintain the new search mappings. Read-only servers require this prepared schema and never run migrations themselves. Upgrade all readers before exporting [schema 9 backups](backup.md#migration).
 
 ## Uninstall
 

@@ -192,7 +192,7 @@ After import, archive data and live data live in the same canonical tables. Ther
 - **Bio entities** → `profile_bio_entities` table for extracted `@handle`, domain, and company-phrase identity hints
 - **Blocks** (when present in the archive export) → `blocks` table per account
 
-Tweets whose archive timestamps are missing or impossible (`1970-01-01` rows) get bucketed into `data/tweets/unknown.jsonl` on backup export rather than pretending they belong to 1970.
+Tweets whose archive timestamps are missing or impossible (`1970-01-01` rows) get bucketed into `data/v9/tweets/unknown-HH.jsonl` on backup export rather than pretending they belong to 1970.
 
 ## After import
 

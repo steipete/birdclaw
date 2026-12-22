@@ -35,6 +35,8 @@ it("skips only an applied generation, still publishes local changes and validate
 	const options = setup();
 	const { db, repoPath } = options;
 	const published = await syncBackup(options);
+	expect(published.exportResult.manifest.schemaVersion).toBe(9);
+	expect(appliedBackup(db)?.schemaVersion).toBe(9);
 	const before = readFileSync(path.join(repoPath, "manifest.json"));
 	const repeat = await syncBackup(options);
 	expect(repeat.imported).toBe(false);
@@ -105,9 +107,10 @@ it.each([false, true])(
 				reference.manifest.files,
 			);
 			expect(actual.exportResult.manifest.counts.tweets).toBe(3);
+			// Schema 9 still joins every body and observation on a changed generation.
 			expect(
 				db.prepare("select count(*) n from writes where kind='revision'").get(),
-			).toEqual({ n: connected ? 1 : 0 });
+			).toEqual({ n: 1 });
 			expect(
 				db.prepare("select like_count from tweets where id='shared'").get(),
 			).toEqual({ like_count: 42 });
