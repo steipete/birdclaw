@@ -2,6 +2,7 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { Command } from "commander";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const ensureBirdclawDirsMock = vi.fn();
@@ -1552,6 +1553,143 @@ describe("cli", () => {
 		error.mockRestore();
 	});
 
+	it("guards every registered option and positional before dispatch", async () => {
+		const { program, runCliMain } = await loadCli();
+		const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+		const error = vi.spyOn(console, "error").mockImplementation(() => {});
+		program.hook("preAction", () => {
+			throw new Error("unexpected dispatch");
+		});
+		async function check(args: string[], code: number, text: string) {
+			process.exitCode = 0;
+			stdout.mockClear();
+			error.mockClear();
+			await runCliMain(["node", "birdclaw", "--json", ...args]);
+			expect({ args, code: process.exitCode }).toEqual({ args, code });
+			const [output, silent] = code ? [error, stdout] : [stdout, error];
+			expect(output).toHaveBeenCalledWith(expect.stringContaining(text));
+			expect(silent).not.toHaveBeenCalled();
+		}
+		async function visit(command: Command, path: string[]) {
+			const operands = command.registeredArguments.map(() => "sample");
+			const usage = ["Usage: birdclaw", ...path].join(" ");
+			const prefix = [...path, ...operands];
+			for (const help of ["--help", "-h"]) {
+				await check([...prefix, help], 0, usage);
+			}
+			for (const option of command.options) {
+				const flag = option.long ?? option.short!;
+				for (const help of ["--help", "-h"]) {
+					await check([...prefix, flag, help], 0, usage);
+				}
+				if (!option.required && !option.optional) continue;
+				for (const values of [
+					[flag],
+					[flag, ""],
+					[flag, " \t"],
+					[flag + "="],
+					[flag + "=  "],
+					[flag, "--json"],
+					[flag, "-x"],
+					[flag, "--"],
+				]) {
+					await check([...prefix, ...values], 2, flag + " needs a value");
+				}
+			}
+			for (const [i, arg] of command.registeredArguments.entries()) {
+				for (const blank of ["", " \t"]) {
+					const values = [...operands];
+					values[arg.variadic ? i + 1 : i] = blank;
+					await check([...path, ...values], 2, arg.name());
+					await check([...path, "--", ...values], 2, arg.name());
+				}
+				if (arg.required)
+					await check([...path, ...operands.slice(0, i)], 2, arg.name());
+			}
+			for (const child of command.commands)
+				await visit(child, [...path, child.name()]);
+		}
+		try {
+			await visit(program, []);
+			await check(
+				["--help", "backup", "import", "repo", "--restore"],
+				0,
+				"birdclaw backup import",
+			);
+			await check(["help", "backup", "export"], 0, "birdclaw backup export");
+			await check(["help", "backpu", "import"], 2, "Unknown help topic");
+			await check(["help", "backup", "typo"], 2, "Unknown help topic");
+			await check(
+				["help", "backup", "typo", "-h"],
+				0,
+				"Usage: birdclaw backup ",
+			);
+			await check(
+				["jobs", "-h", "install-account-launchd"],
+				0,
+				"birdclaw jobs install-account-launchd",
+			);
+			await check(
+				["research", "query", "--out=", "--help"],
+				0,
+				"birdclaw research",
+			);
+			await check(
+				["search", "tweets", "--resource", "typo", "-h"],
+				0,
+				"birdclaw search tweets",
+			);
+			await check(["search", "tweets", "--resource", "typo"], 2, "--resource");
+			await check(["backup", "import", "-repo"], 2, "Use --");
+			await check(["backup", "import", "-", "--restore"], 2, "Use --");
+			await check(["db", "vacuum", "--bogus", "--", "--help"], 2, "--bogus");
+			await check(["db", "vacuum", "--json=bad", "--", "-h"], 2, "--json");
+			await check(["research", "--out", "--refresh"], 2, "--out=value");
+			program.option("--config <file>");
+			await check(["--config", "", "init"], 2, "--config needs a value");
+			await check(["init", "--config="], 2, "--config needs a value");
+			await check(["--config", "-h", "db", "vacuum"], 0, "birdclaw db vacuum");
+			expect(getDefaultAccountSelectorMock).not.toHaveBeenCalled();
+			expect(resolveOperationAccountMock).not.toHaveBeenCalled();
+			expect(maybeAutoUpdateBackupMock).not.toHaveBeenCalled();
+		} finally {
+			process.exitCode = 0;
+			stdout.mockRestore();
+			error.mockRestore();
+		}
+	});
+
+	it("preserves literal dash-prefixed values and repeated arguments", async () => {
+		const { runCli } = await loadCli();
+		await runCli([
+			"node",
+			"birdclaw",
+			"jobs",
+			"install-account-launchd",
+			"--runtime-arg=--no-env-file",
+			"--runtime-arg=-h",
+		]);
+		expect(installAccountSyncLaunchAgentMock).toHaveBeenCalledWith(
+			expect.objectContaining({ runtimeArgs: ["--no-env-file", "-h"] }),
+		);
+		await runCli(["node", "birdclaw", "search", "tweets", "--", "--help"]);
+		expect(listTimelineItemsMock).toHaveBeenCalledWith(
+			expect.objectContaining({ search: "--help" }),
+		);
+		await runCli([
+			"node",
+			"birdclaw",
+			"backup",
+			"import",
+			"--restore",
+			"--",
+			"-",
+		]);
+		expect(importBackupMock).toHaveBeenCalledWith(
+			expect.objectContaining({ repoPath: "-", mode: "replace" }),
+		);
+	});
+
 	it("shows global JSON help on nested commands", async () => {
 		const { program } = await loadCli();
 		const search = program.commands.find(
@@ -2240,7 +2378,7 @@ describe("cli", () => {
 		consoleErrorMock.mockRestore();
 	});
 
-	it("rejects empty archive import selections", async () => {
+	it("rejects archive selections with only separators", async () => {
 		const consoleErrorMock = vi
 			.spyOn(console, "error")
 			.mockImplementation(() => {});
@@ -2253,7 +2391,7 @@ describe("cli", () => {
 			"archive",
 			"/tmp/explicit.zip",
 			"--select",
-			"",
+			" , ",
 		]);
 
 		expect(process.exitCode).toBe(1);
@@ -3260,7 +3398,7 @@ describe("cli", () => {
 				consoleErrorMock.mockClear();
 				queryMock.mockClear();
 
-				await runCli(["node", "birdclaw", ...args, "--limit", limit]);
+				await runCli(["node", "birdclaw", ...args, `--limit=${limit}`]);
 
 				expect(consoleErrorMock).toHaveBeenCalledWith(
 					JSON.stringify({ error: "--limit must be a non-negative integer" }),
@@ -3273,26 +3411,23 @@ describe("cli", () => {
 	);
 
 	it.each([
-		["dms", "list", "--limit", "-1"],
+		["dms", "list", "--limit=-1"],
 		["dms", "list", "--limit", "NaN"],
-		["dms", "list", "--limit", ""],
-		["dms", "list", "--limit", " "],
 		["dms", "list", "--limit", "9007199254740992"],
 		["dms", "list", "--min-influence-score", "NaN"],
-		["dms", "sync", "--cache-ttl", "-1"],
+		["dms", "sync", "--cache-ttl=-1"],
 		["search", "dms", "query", "--max-influence-score", "Infinity"],
-		["graph", "top-followers", "--limit", "-1"],
+		["graph", "top-followers", "--limit=-1"],
 		["lists", "members", "--limit", "1.5"],
-		["mentions", "export", "--max-pages", "-1"],
+		["mentions", "export", "--max-pages=-1"],
 		["sync", "timeline", "--max-pages", "NaN"],
-		["sync", "lists", "--delay-ms", "-1"],
+		["sync", "lists", "--delay-ms=-1"],
 		["jobs", "install-account-launchd", "--limit", "bad"],
-		["inbox", "--min-score", ""],
 		["research", "--thread-depth", "bad"],
 		["media", "fetch", "--max-bytes", "Infinity"],
-		["blocks", "list", "--limit", "-1"],
-		["whois", "query", "--context", "-1"],
-		["show", "thread", "tweet_001", "--limit", "-1"],
+		["blocks", "list", "--limit=-1"],
+		["whois", "query", "--context=-1"],
+		["show", "thread", "tweet_001", "--limit=-1"],
 	])(
 		"validates numeric input before account selection or I/O: %j",
 		async (...args) => {
@@ -3476,7 +3611,7 @@ describe("cli", () => {
 			for (const value of ["abc", "NaN", "Infinity", "-Infinity", "1e999"]) {
 				process.exitCode = 0;
 				consoleErrorMock.mockClear();
-				await runCli(["node", "birdclaw", ...args, option, value]);
+				await runCli(["node", "birdclaw", ...args, `${option}=${value}`]);
 				expect(consoleErrorMock).toHaveBeenCalledWith(
 					JSON.stringify({
 						error: `${option} must be ${option === "--limit" ? "a non-negative integer" : "a finite number"}`,
@@ -3536,7 +3671,7 @@ describe("cli", () => {
 			for (const value of values) {
 				process.exitCode = 0;
 				readModelMock.mockClear();
-				await runCli(["node", "birdclaw", ...args, option, value]);
+				await runCli(["node", "birdclaw", ...args, `${option}=${value}`]);
 				expect(process.exitCode).toBe(0);
 				expect(readModelMock).toHaveBeenCalledWith(
 					expect.objectContaining({
@@ -3560,8 +3695,7 @@ describe("cli", () => {
 					"birdclaw",
 					"inbox",
 					"--score",
-					"--limit",
-					limit,
+					`--limit=${limit}`,
 				]);
 				expect(process.exitCode).toBe(1);
 				expect(maybeAutoUpdateBackupMock).not.toHaveBeenCalled();
@@ -4166,6 +4300,17 @@ describe("cli", () => {
 	it.each([
 		{ args: ["dms", "list", "--account", ""], flag: "--account" },
 		{
+			args: ["search", "tweets", "--since", "", "--since", "2026-01-01"],
+			flag: "--since",
+		},
+		{ args: ["search", "tweets", "--until", "  "], flag: "--until" },
+		{ args: ["backup", "export", "--repo", ""], flag: "--repo" },
+		{ args: ["research", "--out="], flag: "--out" },
+		{
+			args: ["discuss", "topic", "--mode", "xurl", "--pagination-token", "  "],
+			flag: "--pagination-token",
+		},
+		{
 			args: ["sync", "bookmarks", "--account="],
 			flag: "--account",
 			configured: "acct_primary",
@@ -4177,20 +4322,24 @@ describe("cli", () => {
 			flag: "--participant",
 		},
 	])(
-		"rejects blank selectors before dispatching $args",
+		"rejects blank values before dispatching $args",
 		async ({ args, flag, configured }) => {
 			getDefaultAccountSelectorMock.mockReturnValue(configured);
 			const error = vi.spyOn(console, "error").mockImplementation(() => {});
 			try {
 				const { runCliMain } = await loadCli();
 				await runCliMain(["node", "birdclaw", ...args, "--json"]);
-				expect(process.exitCode).toBe(1);
-				expect(error).toHaveBeenCalledWith(
-					JSON.stringify({ error: `${flag} must not be empty` }),
+				expect(process.exitCode).toBe(2);
+				expect(JSON.parse(String(error.mock.lastCall?.[0])).error).toContain(
+					`${flag} needs a value`,
 				);
 				expect(consoleLogMock).not.toHaveBeenCalled();
+				expect(getDefaultAccountSelectorMock).not.toHaveBeenCalled();
 				expect(resolveOperationAccountMock).not.toHaveBeenCalled();
 				expect(maybeAutoUpdateBackupMock).not.toHaveBeenCalled();
+				expect(exportBackupMock).not.toHaveBeenCalled();
+				expect(runResearchModeMock).not.toHaveBeenCalled();
+				expect(streamSearchDiscussionMock).not.toHaveBeenCalled();
 				expect(syncTimelineCollectionMock).not.toHaveBeenCalled();
 				expect(listDmConversationsMock).not.toHaveBeenCalled();
 				expect(listTimelineItemsMock).not.toHaveBeenCalled();

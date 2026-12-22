@@ -219,7 +219,8 @@ async function smokeRuntime({
 		[["backup", "export", "--json"], 2],
 		[["show", "tweet", "--json"], 2],
 		[["--json"], 2],
-		[["dms", "list", "--limit", "-1", "--json"], 1],
+		[["dms", "list", "--limit", "-1", "--json"], 2],
+		[["dms", "list", "--limit=-1", "--json"], 1],
 		[["show", "tweet", "tweet_001", "--account", "@birdclaw_lab", "--json"], 1],
 		[["backup", "import", path.join(tempRoot, "missing-backup"), "--json"], 1],
 	]) {
