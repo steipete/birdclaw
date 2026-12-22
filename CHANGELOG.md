@@ -1,10 +1,23 @@
 # CHANGELOG
 
-## 0.19.3 - Unreleased
+## 0.19.4 - Unreleased
+
+## 0.19.3 - 2026-12-22
+
+**Highlights:** An empty `--account`, `--list`, `--list-id` or `--participant` (for example, from an unset shell variable) could show results from all accounts or sync the default account. Birdclaw now reports an error. This patch also fixes mobile layouts and includes Hono security fixes.
+
+**Upgrade every machine sharing a backup to 0.19.0 or newer before any machine starts writing schema 9.** Version 0.19.3 still writes schema 8.
 
 - Reject blank `--account`, `--list`, `--list-id`, and `--participant` values before they can broaden a search or run a sync against the configured default.
-- Correct the sync, search and compose guides, including the multi-collection job and the behavior of disabled live writes.
 - Keep Inbox actions, Links filters and the list of sharers on screen at phone widths.
+- Correct the sync, search and compose guides, including the multi-collection job and the behavior of disabled live writes.
+- Update Hono to [4.13.28](https://github.com/honojs/hono/releases/tag/v4.13.28) for security fixes in streaming responses, request validation and HTML escaping.
+
+**Known issue [#287](https://github.com/steipete/birdclaw/issues/287)**
+
+Merging into an older archive can fail with `UNIQUE constraint failed: profiles.handle` after an X handle moves between accounts. The merge rolls back without changing the archive. **Only on a machine that holds a copy**, copy the database first, then run `birdclaw backup import <repo> --restore`. This replaces the local archive and deletes local-only rows.
+
+[npm](https://www.npmjs.com/package/birdclaw/v/0.19.3) · [Tarball](https://registry.npmjs.org/birdclaw/-/birdclaw-0.19.3.tgz) · [Integrity](https://registry.npmjs.org/birdclaw/0.19.3) · [Release checks](https://github.com/steipete/birdclaw/actions/workflows/release.yml?query=branch%3Av0.19.3)
 
 ## 0.19.2 - 2026-12-22
 
