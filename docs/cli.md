@@ -220,7 +220,7 @@ birdclaw backup export --repo ~/Projects/birdclaw-store --commit --push
 
 - clones/configures the backup Git repo when needed
 - pulls the backup repo before reading
-- merge-imports remote backup rows into local SQLite
+- skips the merge when the validated schema 8 backup matches the last generation this database applied, otherwise merges remote rows into local SQLite
 - exports the local union back into deterministic text shards
 - commits and pushes the backup repo
 

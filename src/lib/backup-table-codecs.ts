@@ -207,10 +207,23 @@ function defineTable(
 		expression === null
 			? []
 			: [
-					`${column} = ${typeof expression === "function" ? expression(name, column) : expression}`,
+					{
+						column,
+						value:
+							typeof expression === "function"
+								? expression(name, column)
+								: expression,
+					},
 				],
 	);
-	const conflict = `on conflict${conflictKey} do ${updates.length ? "update set " + updates.join(", ") : "nothing"}`;
+	// Compare the merged values, including NULLs, before firing UPDATE triggers.
+	const assignment = updates
+		.map(({ column, value }) => `${column} = ${value}`)
+		.join(", ");
+	const changed = updates
+		.map(({ column, value }) => `${name}.${column} is not (${value})`)
+		.join(" or ");
+	const conflict = `on conflict${conflictKey} do ${updates.length ? "update set " + assignment + " where " + changed : "nothing"}`;
 	return {
 		...shards,
 		exportSql: `select ${(exportColumns ?? columns).join(", ")} from ${name} order by ${orderBy}`,

@@ -2,6 +2,8 @@
 
 ## 0.19.2 - Unreleased
 
+- Speed up daily `backup sync` by skipping an already applied backup and avoiding redundant writes while still publishing local changes.
+
 ## 0.19.1 - 2026-12-21
 
 **Highlights:** Sync multi-gigabyte backups on Node without raising the heap limit.

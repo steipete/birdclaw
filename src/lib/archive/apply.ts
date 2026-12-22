@@ -4,6 +4,7 @@ import type {
 	ArchiveImportPlan,
 	ArchiveProfileRow,
 } from "../archive-import-plan";
+import { forgetAppliedBackup } from "../backup-sync-state";
 import { databaseWriteEffect } from "../database-writer";
 import type { ImportRepository } from "../import-repository";
 import type { Database } from "../sqlite";
@@ -583,6 +584,7 @@ export function applyArchiveImportPlanEffect({
 		}
 		yield* databaseWriteEffect(() => {
 			if (restore) {
+				forgetAppliedBackup(db);
 				if (includeTweets) {
 					repository.clearAuthoredSyncCursors("acct_primary");
 					repository.clearMentionSyncState("acct_primary");
