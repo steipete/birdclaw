@@ -50,7 +50,7 @@ Design rules:
 - **tweet tombstones and revisions** preserve explicit deletions, subordinate media/quote deletion state, and observable edit chains without re-exposing deleted or superseded rows through search
 - **likes** and **bookmarks** are stored as collection edges and mirrored into the timeline rows so existing queries keep working
 - **profiles** include bio, follower/following counts, profile URL, location, verification type, structured URL entities, and raw profile JSON so the snapshot is meaningful on its own
-- **profile affiliations** preserve X badge/highlighted-label organization edges separately from profile rows
+- **profile affiliations** preserve X badge/highlighted-label organization edges separately from profile rows. When organization aliases collapse, differing active labels remain in member history without advancing the profile observation date
 - **profile snapshots** preserve deduplicated profile-history states for identity evidence over time
 - **profile bio entities** preserve extracted `@handle`, domain, and company-phrase identity hints, including inactive historical values
 - **follow graph** shards preserve followers/following snapshots, snapshot members, current edges, and append-only churn events
