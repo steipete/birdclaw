@@ -294,23 +294,30 @@ function liveProfileStateLastSeenAt(
 }
 
 function indexImportedProfileSnapshotRecency(
-	rows: readonly Record<string, unknown>[],
+	scratch: Database,
+	rows: Iterable<Record<string, unknown>>,
 ) {
-	const recency = new Map<string, string>();
+	scratch.exec(
+		"create table recency (profile text, state text, seen text, primary key(profile,state)) without rowid",
+	);
+	const put = scratch.prepare(`insert into recency values(?,?,?)
+		on conflict do update set seen=max(seen,excluded.seen)`);
 	for (const row of rows) {
 		if (
-			typeof row.profile_id !== "string" ||
-			typeof row.last_seen_at !== "string"
-		) {
-			continue;
-		}
-		const key = `${row.profile_id}\0${profileSnapshotStateKey(row)}`;
-		const current = recency.get(key);
-		if (!current || row.last_seen_at > current) {
-			recency.set(key, row.last_seen_at);
-		}
+			typeof row.profile_id === "string" &&
+			typeof row.last_seen_at === "string"
+		)
+			put.run(row.profile_id, profileSnapshotStateKey(row), row.last_seen_at);
 	}
-	return recency;
+	const lookup = scratch.prepare(
+		"select seen from recency where profile=? and state=?",
+	);
+	return (profileId: string, row: PortableProfileRow) =>
+		(
+			lookup.get(profileId, profileSnapshotStateKey(row)) as
+				| { seen: string }
+				| undefined
+		)?.seen;
 }
 
 function currentProfileRow(db: Database, profileId: string) {
@@ -346,28 +353,52 @@ function preserveCurrentProfileState(
 
 export function reconcileBackupProfileRows({
 	db,
+	scratch,
 	profileRows,
 	profileSnapshotRows,
 	selectedAccount,
 }: {
 	db: Database;
-	profileRows: readonly PortableProfileRow[];
-	profileSnapshotRows: readonly PortableProfileRow[];
+	scratch: Database;
+	profileRows: () => Iterable<PortableProfileRow>;
+	profileSnapshotRows: Iterable<PortableProfileRow>;
 	selectedAccount?: SelectedAccountIdentity;
 }) {
-	const importedSnapshotRecency =
-		indexImportedProfileSnapshotRecency(profileSnapshotRows);
-	const incomingHandleOwners = new Map<string, Set<string>>();
-	for (const row of profileRows) {
-		if (typeof row.handle !== "string" || typeof row.id !== "string") continue;
-		const key = profileHandleKey(row.handle);
-		const owners = incomingHandleOwners.get(key) ?? new Set<string>();
-		owners.add(row.id);
-		incomingHandleOwners.set(key, owners);
+	const importedLastSeen = indexImportedProfileSnapshotRecency(
+		scratch,
+		profileSnapshotRows,
+	);
+	// Resolve against all incoming owners and the pre-insert database before
+	// inserting any reconciled rows. Finalize aliases only after all references.
+	scratch.exec(`
+		create table owners(handle text, id text, primary key(handle,id)) without rowid;
+		create index owners_by_id on owners(id);
+		create table reserved(handle text primary key);
+		create table prepared_profiles(payload text);
+		create table legacy_plans(payload text);
+	`);
+	const owner = scratch.prepare("insert or ignore into owners values (?,?)");
+	for (const row of profileRows()) {
+		if (typeof row.handle === "string" && typeof row.id === "string")
+			owner.run(profileHandleKey(row.handle), row.id);
 	}
-	const unavailableHandleKeys = new Set(incomingHandleOwners.keys());
-	const legacyProfileMergePlans: BackupLegacyProfileMergePlan[] = [];
-	const rows = profileRows.map((input) => {
+	const unavailableHandleKeys = {
+		has: (handle: string) =>
+			Boolean(
+				scratch
+					.prepare(
+						"select 1 from owners where handle=? union all select 1 from reserved where handle=? limit 1",
+					)
+					.get(handle, handle),
+			),
+		add: (handle: string) =>
+			scratch.prepare("insert or ignore into reserved values(?)").run(handle),
+	};
+	const savePlan = (plan: BackupLegacyProfileMergePlan) =>
+		scratch
+			.prepare("insert into legacy_plans values(?)")
+			.run(JSON.stringify(plan));
+	function prepare(input: PortableProfileRow) {
 		const incoming = { ...input };
 		const profileId = typeof incoming.id === "string" ? incoming.id : "";
 		const incomingHandle =
@@ -411,7 +442,9 @@ export function reconcileBackupProfileRows({
 			const canonicalProfileExists = Boolean(
 				profileId === "profile_me" &&
 				canonicalProfileId &&
-				(profileRows.some((row) => row.id === canonicalProfileId) ||
+				(scratch
+					.prepare("select 1 from owners where id=?")
+					.get(canonicalProfileId) ||
 					db
 						.prepare("select 1 from profiles where id = ?")
 						.get(canonicalProfileId)),
@@ -425,7 +458,7 @@ export function reconcileBackupProfileRows({
 				profileHandleKey(selectedAccount.username) ===
 					profileHandleKey(incomingHandle),
 			);
-			legacyProfileMergePlans.push({
+			savePlan({
 				profileId,
 				incomingProfileRow: {
 					...incoming,
@@ -439,10 +472,7 @@ export function reconcileBackupProfileRows({
 				...(existingLegacyProfile
 					? { existingRawJson: existingLegacyProfile.raw_json }
 					: {}),
-				incomingLastSeenAt:
-					importedSnapshotRecency.get(
-						`${profileId}\0${profileSnapshotStateKey(incoming)}`,
-					) ?? null,
+				incomingLastSeenAt: importedLastSeen(profileId, incoming) ?? null,
 				...((canProveSelectedAccount || profileId !== "profile_me") &&
 				externalUserId &&
 				canonicalProfileId
@@ -454,11 +484,10 @@ export function reconcileBackupProfileRows({
 					: {}),
 			});
 
-			const incomingOwners = incomingHandleOwners.get(
-				profileHandleKey(incomingHandle),
-			);
 			const handleCollision = Boolean(
-				(incomingOwners && incomingOwners.size > 1) ||
+				scratch
+					.prepare("select 1 from owners where handle=? and id<>?")
+					.get(profileHandleKey(incomingHandle), profileId) ||
 				db
 					.prepare(
 						"select 1 from profiles where lower(handle) = lower(?) and id <> ?",
@@ -481,9 +510,7 @@ export function reconcileBackupProfileRows({
 		if (!externalUserId || !incomingHandle) return incoming;
 
 		const current = currentProfileRow(db, profileId);
-		const incomingLastSeenAt = importedSnapshotRecency.get(
-			`${profileId}\0${profileSnapshotStateKey(incoming)}`,
-		);
+		const incomingLastSeenAt = importedLastSeen(profileId, incoming);
 		const currentLastSeenAt = current
 			? liveProfileStateLastSeenAt(db, profileId, current)
 			: null;
@@ -522,8 +549,23 @@ export function reconcileBackupProfileRows({
 			handle,
 		);
 		return incoming;
-	});
-	return { rows, legacyProfileMergePlans };
+	}
+	const insert = scratch.prepare("insert into prepared_profiles values(?)");
+	for (const row of profileRows()) insert.run(JSON.stringify(prepare(row)));
+	function* read<T>(sql: string) {
+		for (const { payload } of scratch.prepare(sql).iterate() as Iterable<{
+			payload: string;
+		}>)
+			yield JSON.parse(payload) as T;
+	}
+	return {
+		rows: read<PortableProfileRow>(
+			"select payload from prepared_profiles order by rowid",
+		),
+		legacyProfileMergePlans: read<BackupLegacyProfileMergePlan>(
+			"select payload from legacy_plans order by rowid",
+		),
+	};
 }
 
 export function finalizeBackupProfileRows({
@@ -531,7 +573,7 @@ export function finalizeBackupProfileRows({
 	legacyProfileMergePlans,
 }: {
 	db: Database;
-	legacyProfileMergePlans: readonly BackupLegacyProfileMergePlan[];
+	legacyProfileMergePlans: Iterable<BackupLegacyProfileMergePlan>;
 }) {
 	for (const plan of legacyProfileMergePlans) {
 		const { selectedAccount, externalUserId, canonicalProfileId, profileId } =
@@ -676,7 +718,7 @@ function collisionHandle(
 	db: Database,
 	profileId: string,
 	prefix: string,
-	unavailableHandleKeys: ReadonlySet<string> = new Set(),
+	unavailableHandleKeys: Pick<ReadonlySet<string>, "has"> = new Set(),
 ) {
 	const digest = createHash("sha1")
 		.update(profileId)
@@ -702,7 +744,7 @@ export function allocateReservedProfileHandle(
 	db: Database,
 	profileId: string,
 	kind: "stub" | "stale" = "stub",
-	unavailableHandleKeys: ReadonlySet<string> = new Set(),
+	unavailableHandleKeys: Pick<ReadonlySet<string>, "has"> = new Set(),
 ) {
 	return collisionHandle(
 		db,

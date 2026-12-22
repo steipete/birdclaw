@@ -1,8 +1,11 @@
+import { toJsonRecord, writeBackupShardsEffect } from "./backup-export";
+import { createBackupLayoutValidator } from "./backup-layout";
 import {
-	createBackupLayoutValidator,
-	parseBackupLayoutPath,
-	reassembleBackupRows,
-} from "./backup-layout";
+	stageBackupImportEffect,
+	withBackupScratch,
+	validateBackupFileEffect,
+} from "./backup-input";
+import { mergeBackupRows } from "./backup-merge";
 import {
 	syncDirectory,
 	durableMkdir,
@@ -16,7 +19,6 @@ import {
 	validateRealTransactionDirectory,
 	validateTransactionTree,
 	resolveBackupFilePath,
-	assertBackupPathInsideRealRootEffect,
 	assertReadableBackupFileEffect,
 	assertNoSymlinkAncestorEffect,
 } from "./backup-filesystem";
@@ -31,13 +33,7 @@ import { Data, Effect, Either } from "effect";
 import NativeSqliteDatabase, { type Database } from "./sqlite";
 import {
 	BACKUP_TABLE_CODECS,
-	adaptLegacyTweetState,
-	backupShardForPath,
-	buildBackupShardsFromRowSets,
 	countBackupFiles,
-	createBackupImportRows,
-	logicalBackupShardPath,
-	type BackupImportRows,
 	type BackupJsonRecord as JsonRecord,
 	type BackupJsonValue as JsonValue,
 } from "./backup-table-codecs";
@@ -55,24 +51,8 @@ import {
 	trySync,
 	tryPromise,
 } from "./effect-runtime";
-import { getImportRepository } from "./import-repository";
-import {
-	mergeTweetRevisionChain,
-	reconcileTweetTombstones,
-} from "./tweet-retention";
-import {
-	collectIngestionSourcesEffect,
-	streamJsonLines,
-} from "./streaming-ingestion";
 import { runSubprocessEffect, SubprocessError } from "./subprocess";
 import { acquireScheduledJobLockEffect } from "./scheduled-job";
-import {
-	finalizeBackupProfileRows,
-	reconcileBackupProfileRows,
-	type BackupLegacyProfileMergePlan,
-} from "./profile-identity";
-import { resolveLiveSyncAccount } from "./live-sync-engine";
-
 const BACKUP_SCHEMA_VERSION = 8;
 const MAX_SUPPORTED_BACKUP_SCHEMA_VERSION = 9;
 const MIN_SUPPORTED_BACKUP_SCHEMA_VERSION = 1;
@@ -387,60 +367,8 @@ function canonicalStringify(value: JsonValue): string {
 		.join(",")}}`;
 }
 
-function toJsonRecord(row: Record<string, unknown>): JsonRecord {
-	const result: JsonRecord = {};
-	for (const [key, value] of Object.entries(row)) {
-		if (
-			value === null ||
-			typeof value === "string" ||
-			typeof value === "number" ||
-			typeof value === "boolean"
-		) {
-			result[key] = value;
-			continue;
-		}
-		result[key] = JSON.parse(JSON.stringify(value)) as JsonValue;
-	}
-	return result;
-}
-
 function sha256(content: string | Buffer) {
 	return createHash("sha256").update(content).digest("hex");
-}
-
-const jsonlKeyOrderCache = new Map<string, string[]>();
-
-function jsonlStringify(row: JsonRecord): string {
-	const keys = Object.keys(row);
-	const signature = keys.join("\0");
-	let sortedKeys = jsonlKeyOrderCache.get(signature);
-	if (!sortedKeys) {
-		sortedKeys = [...keys].sort();
-		jsonlKeyOrderCache.set(signature, sortedKeys);
-	}
-	return `{${sortedKeys
-		.map(
-			(key) =>
-				`${JSON.stringify(key)}:${escapeJsonLineSeparators(JSON.stringify(row[key]))}`,
-		)
-		.join(",")}}`;
-}
-
-function escapeJsonLineSeparators(value: string) {
-	return value.replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
-}
-
-function rowsForQuery(db: Database, sql: string, params: unknown[] = []) {
-	return (db.prepare(sql).all(...params) as Record<string, unknown>[]).map(
-		toJsonRecord,
-	);
-}
-
-function getExportRowSets(db: Database) {
-	return BACKUP_TABLE_CODECS.map((codec) => ({
-		logicalName: codec.name,
-		rows: rowsForQuery(db, codec.exportSql),
-	}));
 }
 
 function normalizeMaxBackupShardBytes(value: number | undefined) {
@@ -449,147 +377,6 @@ function normalizeMaxBackupShardBytes(value: number | undefined) {
 		throw new Error("Backup shard byte limit must be a positive integer");
 	}
 	return maxBytes;
-}
-
-function partPath(relativePath: string, partNumber: number) {
-	if (!relativePath.endsWith(".jsonl")) {
-		throw new Error(`Backup shard path must end in .jsonl: ${relativePath}`);
-	}
-	return relativePath.replace(
-		/\.jsonl$/u,
-		`.part-${String(partNumber).padStart(4, "0")}.jsonl`,
-	);
-}
-
-function splitJsonlShard(
-	relativePath: string,
-	rows: JsonRecord[],
-	maxBytes: number,
-) {
-	const parts: JsonRecord[][] = [];
-	let currentRows: JsonRecord[] = [];
-	let currentBytes = 0;
-	for (const [index, row] of rows.entries()) {
-		const rowBytes = Buffer.byteLength(jsonlStringify(row)) + 1;
-		if (rowBytes > maxBytes) {
-			throw new Error(
-				`Backup row exceeds shard byte limit: ${relativePath}:${index + 1} is ${rowBytes} bytes (limit ${maxBytes})`,
-			);
-		}
-		if (currentRows.length > 0 && currentBytes + rowBytes > maxBytes) {
-			parts.push(currentRows);
-			currentRows = [];
-			currentBytes = 0;
-		}
-		currentRows.push(row);
-		currentBytes += rowBytes;
-	}
-	if (currentRows.length > 0) parts.push(currentRows);
-	if (parts.length <= 1) {
-		return [{ relativePath, rows: parts[0] ?? [] }];
-	}
-	return parts.map((partRows, index) => ({
-		relativePath: partPath(relativePath, index + 1),
-		rows: partRows,
-	}));
-}
-
-function writeJsonlFileEffect(
-	repoPath: string,
-	relativePath: string,
-	rows: JsonRecord[],
-): Effect.Effect<BackupFileManifest, unknown> {
-	return Effect.gen(function* () {
-		const fullPath = yield* trySync(() =>
-			resolveBackupFilePath(repoPath, relativePath),
-		);
-		const content = yield* trySync(
-			() => `${rows.map((row) => jsonlStringify(row)).join("\n")}\n`,
-		);
-		yield* assertNoSymlinkAncestorEffect(repoPath, path.dirname(fullPath));
-		yield* tryPromise(() => durableMkdir(path.dirname(fullPath)));
-		yield* assertNoSymlinkAncestorEffect(repoPath, path.dirname(fullPath));
-		yield* assertBackupPathInsideRealRootEffect(
-			repoPath,
-			path.dirname(fullPath),
-		);
-		const outputStat = yield* tryPromise(() => fs.lstat(fullPath)).pipe(
-			Effect.option,
-		);
-		if (outputStat._tag === "Some" && !outputStat.value.isFile()) {
-			return yield* Effect.fail(
-				new Error(`Backup output path is not a regular file: ${relativePath}`),
-			);
-		}
-		const current = yield* tryPromise(() => fs.readFile(fullPath, "utf8")).pipe(
-			Effect.option,
-		);
-		if (current._tag === "None" || current.value !== content) {
-			yield* tryPromise(() => durableWriteFile(fullPath, content, "utf8"));
-		}
-		return {
-			path: relativePath,
-			rows: rows.length,
-			sha256: sha256(content),
-			bytes: Buffer.byteLength(content),
-		};
-	});
-}
-
-function removeStaleBackupFilesEffect(
-	repoPath: string,
-	expectedPaths: Set<string>,
-	directory = DATA_DIR,
-): Effect.Effect<void, unknown> {
-	return Effect.gen(function* () {
-		const fullDirectory = yield* trySync(() =>
-			resolveBackupFilePath(repoPath, directory),
-		);
-		const directoryStat = yield* tryPromise(() => fs.lstat(fullDirectory)).pipe(
-			Effect.option,
-		);
-		if (directoryStat._tag === "None" || !directoryStat.value.isDirectory()) {
-			return;
-		}
-		yield* assertBackupPathInsideRealRootEffect(repoPath, fullDirectory);
-		const entries = yield* tryPromise(() =>
-			fs.readdir(fullDirectory, { withFileTypes: true }),
-		).pipe(Effect.catchAll(() => Effect.succeed([])));
-
-		yield* Effect.forEach(
-			entries,
-			(entry) =>
-				Effect.gen(function* () {
-					const relativePath = path.posix.join(directory, entry.name);
-					const fullPath = yield* trySync(() =>
-						resolveBackupFilePath(repoPath, relativePath),
-					);
-					if (entry.isDirectory()) {
-						yield* removeStaleBackupFilesEffect(
-							repoPath,
-							expectedPaths,
-							relativePath,
-						);
-						const remaining = yield* tryPromise(() => fs.readdir(fullPath));
-						if (remaining.length === 0) {
-							yield* tryPromise(() => fs.rmdir(fullPath));
-						}
-						return;
-					}
-					if (
-						relativePath.endsWith(".jsonl") &&
-						!expectedPaths.has(relativePath)
-					) {
-						const stat = yield* tryPromise(() => fs.lstat(fullPath)).pipe(
-							Effect.option,
-						);
-						if (stat._tag === "Some" && !stat.value.isFile()) return;
-						yield* tryPromise(() => durableRemove(fullPath, { force: true }));
-					}
-				}),
-			{ concurrency: "unbounded" },
-		);
-	});
 }
 
 function computeBackupHash(files: BackupFileManifest[]) {
@@ -3108,32 +2895,11 @@ function exportBackupUnlockedEffect({
 			yield* ensureBackupReadmeEffect(stagingPath);
 			yield* tryPromise(() => durableMkdir(path.join(stagingPath, DATA_DIR)));
 
-			const rowSets = yield* trySync(() =>
-				database.readTransaction(() => getExportRowSets(database))(),
+			const files = yield* writeBackupShardsEffect(
+				database,
+				stagingPath,
+				maxBytes,
 			);
-			const shards = yield* trySync(() =>
-				buildBackupShardsFromRowSets(rowSets),
-			);
-			const shardEntries = yield* trySync(() =>
-				[...shards.entries()].sort(([left], [right]) =>
-					left.localeCompare(right),
-				),
-			);
-			const shardParts = yield* trySync(() =>
-				shardEntries.flatMap(([relativePath, rows]) =>
-					splitJsonlShard(relativePath, rows, maxBytes),
-				),
-			);
-			const expectedPaths = yield* trySync(
-				() => new Set(shardParts.map(({ relativePath }) => relativePath)),
-			);
-			const files = yield* Effect.forEach(
-				shardParts,
-				({ relativePath, rows }) =>
-					writeJsonlFileEffect(stagingPath, relativePath, rows),
-				{ concurrency: 1 },
-			);
-			yield* removeStaleBackupFilesEffect(stagingPath, expectedPaths);
 
 			const counts = yield* trySync(() => countBackupFiles(files));
 			const backupHash = yield* trySync(() => computeBackupHash(files));
@@ -3299,89 +3065,6 @@ function readManifestEffect(
 	});
 }
 
-function readJsonlFilesEffect(
-	repoPath: string,
-	relativePaths: string[],
-): Effect.Effect<JsonRecord[], unknown> {
-	return Effect.gen(function* () {
-		const sources = yield* Effect.forEach(
-			relativePaths,
-			(relativePath) =>
-				Effect.gen(function* () {
-					const filePath = yield* trySync(() =>
-						resolveBackupFilePath(repoPath, relativePath),
-					);
-					yield* assertReadableBackupFileEffect(
-						repoPath,
-						filePath,
-						relativePath,
-					);
-					return {
-						id: relativePath,
-						stream: async function* () {
-							for await (const row of streamJsonLines(filePath)) {
-								yield row.value as JsonRecord;
-							}
-						},
-					};
-				}),
-			{ concurrency: "unbounded" },
-		);
-		return yield* collectIngestionSourcesEffect(sources);
-	});
-}
-
-function readBackupImportRowsEffect(
-	resolvedRepoPath: string,
-	manifest: BackupManifest,
-): Effect.Effect<BackupImportRows, unknown> {
-	return Effect.gen(function* () {
-		const shards = yield* trySync(() => {
-			const groups = new Map<
-				string,
-				{ bodies: string[]; observations: string[] }
-			>();
-			for (const file of manifest.files) {
-				if (!file.path.startsWith("data/")) continue;
-				const { codec, layout } = backupShardForPath(
-					file.path,
-					manifest.schemaVersion,
-				);
-				const group = groups.get(codec.name) ?? {
-					bodies: [],
-					observations: [],
-				};
-				(layout?.observation ? group.observations : group.bodies).push(
-					file.path,
-				);
-				groups.set(codec.name, group);
-			}
-			return groups;
-		});
-		const entries = yield* Effect.forEach(
-			shards,
-			([table, files]) =>
-				Effect.gen(function* () {
-					const bodies = yield* readJsonlFilesEffect(
-						resolvedRepoPath,
-						files.bodies.sort(),
-					);
-					if (manifest.schemaVersion < 9) return [table, bodies] as const;
-					const observations = yield* readJsonlFilesEffect(
-						resolvedRepoPath,
-						files.observations.sort(),
-					);
-					const rows = yield* trySync(() =>
-						reassembleBackupRows(table, bodies, observations),
-					);
-					return [table, rows] as const;
-				}),
-			{ concurrency: "unbounded" },
-		);
-		return Object.assign(createBackupImportRows(), Object.fromEntries(entries));
-	});
-}
-
 function importBackupUnlockedEffect({
 	repoPath,
 	db: providedDb,
@@ -3400,165 +3083,19 @@ function importBackupUnlockedEffect({
 			);
 		}
 
-		const importRows = yield* readBackupImportRowsEffect(
-			resolvedRepoPath,
-			manifest,
-		);
-		yield* trySync(() => {
-			for (const codec of BACKUP_TABLE_CODECS) {
-				const transform = codec.merge.transform;
-				if (transform)
-					importRows[codec.name] = transform(importRows[codec.name]);
-			}
-		});
-		const db = providedDb ?? (yield* trySync(() => openBackupDatabase()));
-		const canonicalTweetState = yield* trySync(() =>
-			adaptLegacyTweetState(
-				manifest.schemaVersion,
-				importRows.tweets,
-				importRows.tweet_collections,
-				importRows.tweet_account_edges,
-			),
-		);
-		importRows.tweet_collections = canonicalTweetState.collections;
-		importRows.tweet_account_edges = canonicalTweetState.timelineEdges;
-		if (manifest.schemaVersion < 7) {
-			const revisionsByRoot = new Map<string, JsonRecord[]>();
-			for (const row of importRows.tweet_revisions) {
-				if (typeof row.root_tweet_id !== "string") continue;
-				const revisions = revisionsByRoot.get(row.root_tweet_id) ?? [];
-				revisions.push(row);
-				revisionsByRoot.set(row.root_tweet_id, revisions);
-			}
-			for (const revisions of revisionsByRoot.values()) {
-				const ordered = revisions
-					.filter(
-						(row) =>
-							typeof row.revision_id === "string" &&
-							typeof row.revision_index === "number",
-					)
-					.sort(
-						(left, right) =>
-							Number(left.revision_index) - Number(right.revision_index) ||
-							(String(left.revision_id) < String(right.revision_id)
-								? -1
-								: String(left.revision_id) > String(right.revision_id)
-									? 1
-									: 0),
-					);
-				const rankGroups = new Map<number, JsonRecord[]>();
-				for (const revision of ordered) {
-					const rank = Number(revision.revision_index);
-					const group = rankGroups.get(rank) ?? [];
-					group.push(revision);
-					rankGroups.set(rank, group);
-				}
-				const groups = [...rankGroups.values()];
-				for (let groupIndex = 1; groupIndex < groups.length; groupIndex += 1) {
-					const older = groups[groupIndex - 1]?.[0];
-					if (!older) continue;
-					for (const newer of groups[groupIndex] ?? []) {
-						importRows.tweet_revision_edges.push({
-							older_revision_id: String(older.revision_id),
-							newer_revision_id: String(newer.revision_id),
-							source: "backup_migration",
-							observed_at:
-								typeof newer.observed_at === "string"
-									? newer.observed_at
-									: new Date(0).toISOString(),
-						});
-					}
-				}
-			}
-		}
-		yield* databaseWriteEffect((writeDb) => {
-			const repository = getImportRepository(writeDb);
-			if (mode === "replace") {
-				repository.clearBackupImport();
-			}
-			const mergeCodecs = [...BACKUP_TABLE_CODECS].sort(
-				(left, right) => left.merge.order - right.merge.order,
-			);
-			let legacyProfileMergePlans: BackupLegacyProfileMergePlan[] = [];
-			for (const codec of mergeCodecs) {
-				let rows = importRows[codec.name];
-				if (mode === "merge" && codec.name === "profiles") {
-					const selectedAccount = writeDb
-						.prepare("select 1 from accounts limit 1")
-						.get()
-						? resolveLiveSyncAccount(writeDb)
-						: undefined;
-					const reconciled = reconcileBackupProfileRows({
-						db: writeDb,
-						profileRows: importRows.profiles,
-						profileSnapshotRows: importRows.profile_snapshots,
-						selectedAccount,
-					});
-					rows = reconciled.rows;
-					legacyProfileMergePlans = reconciled.legacyProfileMergePlans;
-				}
-				repository.insertRows(codec.merge.sql, rows, codec.merge.columns);
-				if (codec.merge.searchKind)
-					repository.refreshSearchRows(codec.merge.searchKind, rows);
-			}
-			if (mode === "merge") {
-				finalizeBackupProfileRows({
-					db: writeDb,
-					legacyProfileMergePlans,
-				});
-			}
-			const importedRevisionChains = new Map<
-				string,
-				Array<{ revisionId: string; revisionIndex: number }>
-			>();
-			const connectedRevisionIds = new Set<string>();
-			for (const row of importRows.tweet_revision_edges) {
-				if (typeof row.older_revision_id === "string") {
-					connectedRevisionIds.add(row.older_revision_id);
-				}
-				if (typeof row.newer_revision_id === "string") {
-					connectedRevisionIds.add(row.newer_revision_id);
-				}
-			}
-			for (const row of importRows.tweet_revisions) {
-				if (
-					typeof row.root_tweet_id !== "string" ||
-					typeof row.revision_id !== "string" ||
-					typeof row.revision_index !== "number"
-				)
-					continue;
-				const chain = importedRevisionChains.get(row.root_tweet_id) ?? [];
-				chain.push({
-					revisionId: row.revision_id,
-					revisionIndex: row.revision_index,
-				});
-				importedRevisionChains.set(row.root_tweet_id, chain);
-			}
-			const processedRevisionIds = new Set<string>();
-			for (const [rootTweetId, chain] of importedRevisionChains) {
-				const onlyRevision = chain.length === 1 ? chain[0] : undefined;
-				if (
-					onlyRevision?.revisionId === rootTweetId &&
-					!connectedRevisionIds.has(onlyRevision.revisionId)
-				) {
-					continue;
-				}
-				if (
-					chain.some((revision) =>
-						processedRevisionIds.has(revision.revisionId),
-					)
-				)
-					continue;
-				const component = mergeTweetRevisionChain(
-					writeDb,
-					chain.map((revision) => revision.revisionId),
+		const db = yield* withBackupScratch((scratch) =>
+			Effect.gen(function* () {
+				yield* stageBackupImportEffect(scratch, resolvedRepoPath, manifest);
+				const database =
+					providedDb ?? (yield* trySync(() => openBackupDatabase()));
+				yield* databaseWriteEffect(
+					(writeDb) =>
+						mergeBackupRows(writeDb, scratch, manifest.schemaVersion, mode),
+					database,
 				);
-				for (const revisionId of component) {
-					processedRevisionIds.add(revisionId);
-				}
-			}
-			reconcileTweetTombstones(writeDb);
-		}, db);
+				return database;
+			}),
+		);
 		yield* trySync(() => refreshReadDatabasePoolAfterBulkWrite(db));
 		const fingerprint = yield* trySync(() =>
 			db.readTransaction(() => getBackupDatabaseFingerprint(db))(),
@@ -4278,66 +3815,39 @@ export function validateBackupEffect(
 			};
 		}
 		const { manifest } = manifestResult;
-		const joins =
-			manifest.schemaVersion === 9 ? createBackupLayoutValidator() : undefined;
-
-		const results = yield* Effect.forEach(
-			manifest.files,
-			(expected) =>
-				Effect.gen(function* () {
-					const filePath = yield* trySync(() =>
-						resolveBackupFilePath(resolvedRepoPath, expected.path),
-					);
-					yield* assertReadableBackupFileEffect(
-						resolvedRepoPath,
-						filePath,
-						expected.path,
-					);
-					const content = yield* tryPromise(() => fs.readFile(filePath));
-					const rows = content
-						.toString("utf8")
-						.split("\n")
-						.filter((line) => line.length > 0);
-					const fileErrors: string[] = [];
-					const layout = joins
-						? yield* trySync(() =>
-								parseBackupLayoutPath(logicalBackupShardPath(expected.path)),
-							)
-						: undefined;
-					for (const [index, line] of rows.entries()) {
-						yield* trySync(() => {
-							const row = JSON.parse(line) as JsonRecord;
-							if (layout) joins?.add(layout, row);
-						}).pipe(
-							Effect.match({
-								onFailure: (error) => {
-									fileErrors.push(
-										`${expected.path}:${index + 1}: ${error.message}`,
-									);
-								},
-								onSuccess: () => undefined,
+		const scan = (joins?: ReturnType<typeof createBackupLayoutValidator>) =>
+			Effect.forEach(
+				manifest.files,
+				(expected) =>
+					validateBackupFileEffect(resolvedRepoPath, expected.path, joins).pipe(
+						Effect.catchAll((error) =>
+							Effect.succeed({
+								file: undefined,
+								errors: [`${expected.path}: ${toError(error).message}`],
 							}),
-						);
-					}
-					return {
-						file: {
-							path: expected.path,
-							rows: rows.length,
-							sha256: sha256(content),
-							bytes: content.byteLength,
-						},
-						errors: fileErrors,
-					};
-				}).pipe(
-					Effect.catchAll((error) =>
-						Effect.succeed({
-							file: undefined,
-							errors: [`${expected.path}: ${toError(error).message}`],
-						}),
+						),
 					),
-				),
-			{ concurrency: 1 },
-		);
+				{ concurrency: 1 },
+			);
+		const results =
+			manifest.schemaVersion !== 9
+				? yield* scan()
+				: yield* withBackupScratch((scratch) =>
+						Effect.gen(function* () {
+							const joins = yield* trySync(() =>
+								createBackupLayoutValidator(scratch),
+							);
+							const scanned = yield* scan(joins);
+							yield* trySync(joins.finish).pipe(
+								Effect.catchAll((error) =>
+									Effect.sync(() => {
+										errors.push(error.message);
+									}),
+								),
+							);
+							return scanned;
+						}),
+					);
 
 		const files: BackupFileManifest[] = [];
 		for (const result of results) {
@@ -4347,18 +3857,9 @@ export function validateBackupEffect(
 			}
 		}
 
-		if (joins) {
-			yield* trySync(joins.finish).pipe(
-				Effect.catchAll((error) =>
-					Effect.sync(() => {
-						errors.push(error.message);
-					}),
-				),
-			);
-		}
-
+		const byPath = new Map(files.map((file) => [file.path, file]));
 		for (const expected of manifest.files) {
-			const file = files.find((entry) => entry.path === expected.path);
+			const file = byPath.get(expected.path);
 			if (!file) {
 				continue;
 			}

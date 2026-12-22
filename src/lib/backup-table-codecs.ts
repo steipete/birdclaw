@@ -959,14 +959,6 @@ export const BACKUP_TABLE_CODECS = Object.entries(definitions).map(
 	}),
 ) as BackupTableCodec<BackupTableName>[];
 
-export type BackupImportRows = Record<BackupTableName, BackupJsonRecord[]>;
-
-export function createBackupImportRows(): BackupImportRows {
-	return Object.fromEntries(
-		BACKUP_TABLE_CODECS.map((codec) => [codec.name, []]),
-	) as unknown as BackupImportRows;
-}
-
 export function adaptLegacyTweetState(
 	schemaVersion: number,
 	tweets: BackupJsonRecord[],
@@ -1080,26 +1072,6 @@ export function backupCodecForPath(
 	codecs: readonly BackupTableCodec[] = BACKUP_TABLE_CODECS,
 ) {
 	return backupShardForPath(relativePath, undefined, codecs).codec;
-}
-
-export function buildBackupShardsFromRowSets(
-	rowSets: ReadonlyArray<{ logicalName: string; rows: BackupJsonRecord[] }>,
-	codecs: readonly BackupTableCodec[] = BACKUP_TABLE_CODECS,
-) {
-	const codecsByName = new Map(codecs.map((codec) => [codec.name, codec]));
-	const shards = new Map<string, BackupJsonRecord[]>();
-	for (const rowSet of rowSets) {
-		const codec = codecsByName.get(rowSet.logicalName);
-		if (!codec)
-			throw new Error(`No backup codec for table: ${rowSet.logicalName}`);
-		for (const row of rowSet.rows) {
-			const relativePath = codec.shardPath(row);
-			const existing = shards.get(relativePath) ?? [];
-			existing.push(row);
-			shards.set(relativePath, existing);
-		}
-	}
-	return shards;
 }
 
 export function countBackupFiles(

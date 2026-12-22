@@ -19,7 +19,11 @@ import {
 	validateBackup,
 } from "./backup";
 import { type BackupJsonRecord } from "./backup-table-codecs";
-import { reassembleBackupRows } from "./backup-layout";
+import {
+	createBackupLayoutValidator,
+	parseBackupLayoutPath,
+} from "./backup-layout";
+import NativeSqliteDatabase from "./sqlite";
 import { recordProfileSnapshot } from "./profile-history";
 
 const home = useTestHome();
@@ -178,16 +182,29 @@ it("restores the same portable database from schema 8 and split schema 9 fixture
 }, 30000);
 
 it("rejects missing, duplicate and orphan observation records rather than losing data", () => {
+	function check(bodies: BackupJsonRecord[], observations: BackupJsonRecord[]) {
+		const scratch = new NativeSqliteDatabase("");
+		try {
+			const joins = createBackupLayoutValidator(scratch);
+			for (const record of observations)
+				joins.add(
+					parseBackupLayoutPath("data/v9/tweets/unknown.observations.jsonl")!,
+					record,
+				);
+			for (const record of bodies)
+				joins.add(
+					parseBackupLayoutPath("data/v9/tweets/unknown-ff.jsonl")!,
+					record,
+				);
+			joins.finish();
+		} finally {
+			scratch.close();
+		}
+	}
 	const body = { id: "t", text: "retained" },
 		observation = { id: "t", like_count: 4 };
-	expect(() => reassembleBackupRows("tweets", [body], [])).toThrow("Missing");
-	expect(() => reassembleBackupRows("tweets", [], [observation])).toThrow(
-		"Orphan",
-	);
-	expect(() =>
-		reassembleBackupRows("tweets", [body], [observation, observation]),
-	).toThrow("duplicate");
-	expect(() =>
-		reassembleBackupRows("tweets", [body, body], [observation]),
-	).toThrow("Duplicate");
+	expect(() => check([body], [])).toThrow("Missing");
+	expect(() => check([], [observation])).toThrow("Orphan");
+	expect(() => check([body], [observation, observation])).toThrow("Duplicate");
+	expect(() => check([body, body], [observation])).toThrow("Duplicate");
 });

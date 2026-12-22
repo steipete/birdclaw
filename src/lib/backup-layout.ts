@@ -1,3 +1,4 @@
+import type { Database } from "./sqlite";
 import type { BackupJsonRecord } from "./backup-table-codecs";
 
 type Layout = {
@@ -117,67 +118,56 @@ function checkedKey(
 	return identity;
 }
 
-// Validate joins in either file order without retaining the content of every shard.
-export function createBackupLayoutValidator() {
-	const tables = new Map<
-		string,
-		{ bodies: Set<string>; observations: Set<string> }
-	>();
+// Match halves in either file order. Validation needs only keys, while
+// import also stores the small observation payload for the eventual join.
+export function createBackupLayoutValidator(scratch: Database) {
+	scratch.exec(`create table layout_keys (
+		name text, identity text, body integer, observation text,
+		primary key (name, identity)
+	) without rowid`);
+	const body = scratch.prepare(`insert into layout_keys(name,identity,body)
+		values (?, ?, 1) on conflict do update set body=1 where body is null`);
+	const observation =
+		scratch.prepare(`insert into layout_keys(name,identity,observation)
+		values (?, ?, ?) on conflict do update set observation=excluded.observation where observation is null`);
+	const tables = new Set<string>();
 	return {
 		add(
 			layout: NonNullable<ReturnType<typeof parseBackupLayoutPath>>,
 			row: BackupJsonRecord,
+			payload = "",
 		) {
 			const identity = checkedKey(row, layout, layout.observation);
-			let group = tables.get(layout.table);
-			if (!group) {
-				group = { bodies: new Set(), observations: new Set() };
-				tables.set(layout.table, group);
-			}
-			const keys = layout.observation ? group.observations : group.bodies;
-			if (keys.has(identity))
+			tables.add(layout.table);
+			const result = layout.observation
+				? observation.run(layout.table, identity, payload)
+				: body.run(layout.table, identity);
+			if (!result.changes)
 				throw new Error(
 					`Duplicate backup ${layout.observation ? "observation" : "body"}: ${layout.table}`,
 				);
-			keys.add(identity);
+			return identity;
 		},
 		finish() {
-			for (const [table, { bodies, observations }] of tables) {
+			for (const table of tables) {
 				if (!byTable.get(table)?.observations) continue;
-				for (const identity of observations) {
-					if (!bodies.has(identity))
-						throw new Error(`Orphan backup observation: ${table}`);
-				}
-				if (observations.size !== bodies.size)
+				if (
+					scratch
+						.prepare(
+							"select 1 from layout_keys where name=? and body is null limit 1",
+						)
+						.get(table)
+				)
+					throw new Error(`Orphan backup observation: ${table}`);
+				if (
+					scratch
+						.prepare(
+							"select 1 from layout_keys where name=? and observation is null limit 1",
+						)
+						.get(table)
+				)
 					throw new Error(`Missing backup observations: ${table}`);
 			}
 		},
 	};
-}
-
-export function reassembleBackupRows(
-	table: string,
-	bodies: BackupJsonRecord[],
-	observations: BackupJsonRecord[],
-) {
-	const layout = byTable.get(table);
-	if (!layout) return bodies;
-	const byKey = new Map<string, BackupJsonRecord>();
-	for (const row of bodies) {
-		const identity = checkedKey(row, layout, false);
-		if (byKey.has(identity)) throw new Error(`Duplicate backup body: ${table}`);
-		byKey.set(identity, { ...row });
-	}
-	const rows = [...byKey.values()];
-	for (const row of observations) {
-		const identity = checkedKey(row, layout, true);
-		const body = byKey.get(identity);
-		if (!body)
-			throw new Error(`Orphan or duplicate backup observation: ${table}`);
-		Object.assign(body, row);
-		byKey.delete(identity);
-	}
-	if (layout.observations && byKey.size)
-		throw new Error(`Missing backup observations: ${table}`);
-	return rows;
 }

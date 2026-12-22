@@ -2,6 +2,8 @@
 
 ## 0.19.1 - Unreleased
 
+- Fix Node heap exhaustion during large backup exports, imports and syncs while preserving schema 8 backup bytes.
+
 ## 0.19.0 - 2026-12-21
 
 **Highlights:** Read schema 9 backups and keep local research private on pull-only replicas.

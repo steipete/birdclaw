@@ -80,6 +80,8 @@ Flags:
 The `data/` directory is fully rewritten on every export. Anything outside `data/` (your README, license, hooks) is left alone.
 Logical shards at or below 48 MiB keep their existing filename. Larger shards become files such as `data/profile_snapshots.part-0001.jsonl`; import and validation accept both layouts.
 
+Export streams rows from a single SQLite read snapshot into staging. Other WAL writers can keep committing while the snapshot is open. Their changes appear in the next export. Birdclaw releases the snapshot and requests a passive checkpoint before syncing staged files, validating them and publishing the generation.
+
 Before pushing, Birdclaw checks the destination manifest to avoid overwriting a newer format. Each configured Git push URL must also allow reading its backup branch. If a destination is offline, an explicit export still saves the local commit and reports the failure.
 
 ## `backup sync`
@@ -126,6 +128,8 @@ Validates the backup first (unless `--no-validate`), then merge-imports rows int
 Merge-import folds legacy profile rows with proven numeric X identities into their canonical profiles after importing all references. Current canonical handles and mutable state are preserved unless matching imported profile snapshots establish a newer state; unproven legacy rows remain separate and receive reserved handles when necessary to avoid collisions.
 
 `--restore` restores exactly from backup and **deletes local portable rows first**. Use it when you want a known-clean state from the backup, e.g. on a new machine. The older `--replace` spelling remains as a deprecated alias.
+
+Large imports stage input and identity indexes in a private temporary SQLite file before applying bounded batches in one write transaction. Allow temporary disk space for the incoming data and its indexes. Validation streams each file and uses temporary SQLite storage to match schema 9 observations.
 
 The FTS5 shadow tables for tweets and DMs are rebuilt from the JSONL text after import, so search is immediately available.
 
