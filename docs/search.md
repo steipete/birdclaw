@@ -24,7 +24,7 @@ Every result includes a snippet of the matching FTS5 fragment plus author, times
 birdclaw search tweets --since 2020-01-01 --until 2021-01-01 --limit 200 --json
 ```
 
-`--since` and `--until` accept ISO dates and snowflake-encoded tweet IDs.
+Use ISO dates or UTC timestamps. The window includes `--since` and excludes `--until`. Birdclaw compares these bounds against stored timestamps without converting tweet IDs.
 
 ### Quality filters
 
@@ -32,7 +32,7 @@ birdclaw search tweets --since 2020-01-01 --until 2021-01-01 --limit 200 --json
 birdclaw search tweets --originals-only --hide-low-quality --limit 500 --json
 ```
 
-- `--originals-only` — exclude retweets and pure quote-tweet shells
+- `--originals-only` — exclude tweets whose text starts with `@`
 - `--hide-low-quality` — apply the heuristic low-signal filter (mass replies, generic praise patterns, pure emoji, link-only spam)
 
 The same heuristic feeds the [Inbox](inbox.md) low-signal flag.
@@ -55,6 +55,8 @@ birdclaw search tweets "local-first" --list-id 1234567890 --json
 ```
 
 `--list` matches a cached List name case-insensitively; ambiguous names fail and print the candidate ids. `--list-id` is exact. Both filters are offline: run `birdclaw sync lists` explicitly to refresh membership. `partial` or `inferred` membership remains searchable, but it may omit accounts not reached by the bounded sync.
+
+The CLI rejects empty and whitespace-only `--account`, `--list`, `--list-id`, and `--participant` values. Omit a flag to leave that filter unset or use the configured account.
 
 ### Author filter
 
@@ -79,7 +81,7 @@ Nonblank queries that contain no searchable terms return no matches. An explicit
 - `--hide-low-quality`
 - `--liked` / `--bookmarked`
 - `--limit <n>`
-- `--json` / `--plain`
+- `--json` for machine-readable output
 
 ## Search DMs
 

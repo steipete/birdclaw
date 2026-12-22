@@ -30,6 +30,8 @@ birdclaw [global flags] <subcommand> [args]
 
 Global flags work before or after subcommands, for example `birdclaw --json db stats` and `birdclaw db stats --json`. Nested `--help` output includes the available global flags. Use `--` before positional values that start with a dash; a literal `--json` after that separator is data, not an output flag. Help and version requests always return text.
 
+Where supported, `--account`, `--list`, `--list-id`, and `--participant` require a nonblank value. An empty selector exits with code 1 before the command runs. Omit `--account` to use the configured default.
+
 ## Config precedence
 
 Command flags > environment overrides > user config
@@ -353,12 +355,10 @@ birdclaw import archive ~/Downloads/twitter-archive.zip --select followers,follo
 
 Common flags:
 
-- `--since <cursor-or-id>`
+- `--since-id <id>` (authored and mentions)
 - `--limit <n>`
-- `--transport <kind>`
-- `--dry-run`
 - `--mode auto|xurl|bird`
-- `--all`
+- `--all` (likes, bookmarks and mention threads)
 - `--max-pages <n>`
 - `--pagination-token <token>` (on `sync likes` and `sync bookmarks` in `xurl` mode)
 - `--early-stop` (on `sync likes` and `sync bookmarks`)

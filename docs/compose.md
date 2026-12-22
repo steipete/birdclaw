@@ -24,13 +24,7 @@ birdclaw compose post "Ship local software."
 birdclaw compose post --account acct_primary "Multi-account post."
 ```
 
-Flags:
-
-- `--account <username>` — account username or stored ID
-- `--reply-to <tweet-id>` — equivalent to `compose reply`
-- `--quote <tweet-id>` — quote-tweet
-- `--media <path>` — attach a local file (planned)
-- `--dry-run` — render the payload, do not publish
+Use `--account <username>` to select a username or stored account ID. For a reply, use `compose reply`. There is no preview flag. Running the command with live writes enabled attempts to publish.
 
 ## compose reply
 
@@ -41,11 +35,7 @@ birdclaw compose reply 1891234567890 "On it."
 birdclaw compose reply tweet_004 "Already shipped."
 ```
 
-The `<tweet-id>` argument accepts:
-
-- canonical numeric Twitter IDs (e.g. `1891234567890`)
-- local short IDs from search results (e.g. `tweet_004`)
-- canonical Twitter URLs (e.g. `https://x.com/user/status/1891...`)
+Use the numeric X tweet ID for a live reply. Birdclaw passes the argument directly to xurl. IDs such as `tweet_004` belong to the local demo.
 
 ## compose dm
 
@@ -62,25 +52,21 @@ All compose commands accept `--account`. For DMs, the selected account must own 
 
 ## Disabling live writes
 
-Set `BIRDCLAW_DISABLE_LIVE_WRITES=1` to make every compose verb a dry-run regardless of flags. CI and the test suite rely on this — see [Configuration](configuration.md#disabling-live-writes).
+Set `BIRDCLAW_DISABLE_LIVE_WRITES=1` to prevent compose commands from publishing. A command that reaches the disabled transport fails with `live writes disabled` and does not save a sent row. See [Configuration](configuration.md#disabling-live-writes).
 
 ```bash
-export BIRDCLAW_DISABLE_LIVE_WRITES=1
-birdclaw compose post "this will not actually post"
+BIRDCLAW_DISABLE_LIVE_WRITES=1 birdclaw serve
 ```
-
-The command still validates the payload and prints what *would* have been sent.
 
 ## Web UI
 
-The web app's `Home`, `Mentions`, and `DMs` lanes all share the same compose backend. Drafts are stored locally in SQLite while you type, so closing a tab does not lose work.
+The web app's `Home`, `Mentions`, and `DMs` lanes share the same compose backend. Save unfinished text before closing the tab.
 
 ## Exit codes
 
 - `0` — published
-- `2` — invalid usage (missing tweet ID, empty body)
-- `3` — auth unavailable for the active account
-- `4` — transport unavailable (`xurl` and `bird` both failed)
+- `1` — account, transport or other runtime failure
+- `2` — invalid usage, such as a missing argument
 
 ## See also
 
