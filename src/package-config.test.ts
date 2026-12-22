@@ -66,7 +66,7 @@ describe("package configuration", () => {
 		});
 		expect(packageJson.overrides).toEqual({
 			"@hono/node-server": "2.1.13",
-			hono: "4.13.27",
+			hono: "4.13.28",
 			nanoid: "6.0.2",
 			"postcss-selector-parser": "6.1.6",
 		});
