@@ -133,6 +133,8 @@ Merge-import folds legacy profile rows with proven numeric X identities into the
 
 `--restore` restores exactly from backup and **deletes local portable rows first**. Use it when you want a known-clean state from the backup, e.g. on a new machine. The older `--replace` spelling remains as a deprecated alias.
 
+If a merge into an older archive fails with `UNIQUE constraint failed: profiles.handle`, an X handle may have moved between accounts ([#287](https://github.com/steipete/birdclaw/issues/287)). Nothing was changed. **Only on a machine that holds a copy**, copy the database first, then run `birdclaw backup import <repo> --restore`. This replaces the local archive and **deletes local-only rows**.
+
 Large imports stage input and identity indexes in a private temporary SQLite file before applying bounded batches in one write transaction. Allow temporary disk space for the incoming data and its indexes. Validation streams each file and uses temporary SQLite storage to match schema 9 observations.
 
 The FTS5 shadow tables for tweets and DMs are rebuilt from the JSONL text after import, so search is immediately available.

@@ -2,7 +2,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { useTestHome } from "../test/test-home";
+import { insertTestProfile, useTestHome } from "../test/test-home";
 import {
 	__test__,
 	exportBackup,
@@ -20,6 +20,33 @@ const testHome = useTestHome({
 afterEach(() => __test__.setBeforeDatabaseOpen(undefined));
 
 describe("backup input validation", () => {
+	it("offers restore advice only for a rolled-back handle collision during merge", async () => {
+		const { db, makeTempDir } = testHome();
+		const repoPath = makeTempDir();
+		insertTestProfile(db, { id: "profile_user_1", handle: "first" });
+		insertTestProfile(db, { id: "profile_user_2", handle: "second" });
+		await exportBackup({ repoPath, db });
+		db.exec("delete from profiles");
+		const before = getBackupDatabaseFingerprint(db);
+		db.exec(`create temp trigger collide after insert on profiles begin
+			update profiles set handle = new.handle;
+		end`);
+		await expect(importBackup({ repoPath, db })).rejects.toThrow(
+			/Nothing was changed.*only a copy.*copy the database first.*birdclaw backup import <repo> --restore.*local-only rows/,
+		);
+		expect(getBackupDatabaseFingerprint(db)).toEqual(before);
+		await expect(
+			importBackup({ repoPath, db, mode: "replace" }),
+		).rejects.toThrow(/^UNIQUE constraint failed: profiles\.handle$/);
+		db.exec(`drop trigger collide;
+			create temp trigger different after insert on profiles begin
+				select raise(abort, 'UNIQUE constraint failed: profiles.handle, profiles.id');
+			end`);
+		await expect(importBackup({ repoPath, db })).rejects.toThrow(
+			/^UNIQUE constraint failed: profiles\.handle, profiles\.id$/,
+		);
+	});
+
 	it.each(
 		[undefined, "8", 1.5, {}, [8], true, null, 0, 10].map((version) => ({
 			version,
