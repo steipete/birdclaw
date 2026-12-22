@@ -3125,7 +3125,17 @@ function importBackupUnlockedEffect(
 					mergeBackupRows(writeDb, scratch, manifest.schemaVersion, mode);
 					if (validation) rememberImport(writeDb, manifest);
 					else forgetAppliedBackup(writeDb);
-				}, database);
+				}, database).pipe(
+					Effect.mapError((error) =>
+						mode === "merge" &&
+						error.message === "UNIQUE constraint failed: profiles.handle"
+							? new Error(
+									"Backup merge failed. An X handle may have moved between accounts. Nothing was changed. If this machine holds only a copy, copy the database first, then run birdclaw backup import <repo> --restore. This replaces the local archive and deletes local-only rows.",
+									{ cause: error },
+								)
+							: error,
+					),
+				);
 				return database;
 			}),
 		);
