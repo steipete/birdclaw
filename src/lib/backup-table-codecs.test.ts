@@ -4,7 +4,6 @@ import {
 	adaptLegacyTweetState,
 	assertBackupTableCodecRegistry,
 	backupCodecForPath,
-	buildBackupShardsFromRowSets,
 	countBackupFiles,
 	logicalBackupShardPath,
 	type BackupTableCodec,
@@ -80,20 +79,7 @@ describe("backup table codecs", () => {
 				columns: ["id"],
 			},
 		};
-		const shards = buildBackupShardsFromRowSets(
-			[
-				{
-					logicalName: "synthetic",
-					rows: [
-						{ id: "one", bucket: "a" },
-						{ id: "two", bucket: "a" },
-					],
-				},
-			],
-			[synthetic],
-		);
-
-		expect(shards.get("data/synthetic/a.jsonl")).toHaveLength(2);
+		expect(synthetic.shardPath({ bucket: "a" })).toBe("data/synthetic/a.jsonl");
 		expect(
 			countBackupFiles(
 				[{ path: "data/synthetic/a.jsonl", rows: 2 }],

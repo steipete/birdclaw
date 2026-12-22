@@ -476,14 +476,7 @@ function placeholders(values: readonly unknown[]) {
 	return values.map(() => "?").join(", ");
 }
 
-function selectRevisionScope(db: Database, tweetIds?: readonly string[]) {
-	if (tweetIds === undefined) {
-		return db
-			.prepare(
-				"select root_tweet_id, revision_id from tweet_revisions order by root_tweet_id, revision_index, revision_id",
-			)
-			.all() as TweetRevisionRow[];
-	}
+function selectRevisionScope(db: Database, tweetIds: readonly string[]) {
 	if (tweetIds.length === 0) return [];
 	const roots = (
 		db
@@ -509,7 +502,9 @@ export function reconcileTweetTombstones(
 			? undefined
 			: Array.from(new Set(touchedTweetIds.filter(Boolean)));
 	if (requestedIds?.length === 0) return;
-	const revisionRows = selectRevisionScope(db, requestedIds);
+	const revisionRows = requestedIds
+		? selectRevisionScope(db, requestedIds)
+		: [];
 	const scopedIds = requestedIds
 		? Array.from(
 				new Set([
@@ -562,60 +557,30 @@ export function reconcileTweetTombstones(
 		where deleted_at is not null
 		${scopedIds ? `and id in (${placeholders(scopedIds)})` : ""}
 	`;
-	let deletedTweets = db
-		.prepare(deletedSql)
-		.all(...(scopedIds ?? [])) as DeletedTweetRow[];
-	const rootByRevisionId = new Map(
-		revisionRows.map((row) => [row.revision_id, row.root_tweet_id]),
-	);
-	const membersByRoot = new Map<string, string[]>();
-	for (const revision of revisionRows) {
-		const members = membersByRoot.get(revision.root_tweet_id) ?? [];
-		members.push(revision.revision_id);
-		membersByRoot.set(revision.root_tweet_id, members);
-	}
-	const deletionByRoot = new Map<string, DeletedTweetRow>();
-	for (const tweet of deletedTweets) {
-		const rootTweetId = rootByRevisionId.get(tweet.id);
-		if (!rootTweetId) continue;
-		const current = deletionByRoot.get(rootTweetId);
-		if (
-			!current ||
-			tweet.deleted_at < current.deleted_at ||
-			(tweet.deleted_at === current.deleted_at &&
-				(deletionAttributionScore(tweet) > deletionAttributionScore(current) ||
-					(deletionAttributionScore(tweet) ===
-						deletionAttributionScore(current) &&
-						tweet.id < current.id)))
-		) {
-			deletionByRoot.set(rootTweetId, tweet);
-		}
-	}
-	const propagateDeletion = db.prepare(`
-		update tweets
-		set deleted_at = ?,
-			deletion_source = ?,
-			deletion_reason = ?
-		where id = ?
+	// Choose the earliest deletion in each affected chain, breaking ties
+	// by attribution completeness then ID. SQLite can spill the sort to disk.
+	const propagate = db.prepare(`
+		with ranked as (
+			select r.root_tweet_id, t.deleted_at, t.deletion_source, t.deletion_reason,
+				row_number() over (
+					partition by r.root_tweet_id
+					order by t.deleted_at,
+						((t.deletion_source is not null) + (t.deletion_reason is not null)) desc,
+						t.id
+				) as position
+			from tweets t join tweet_revisions r on r.revision_id=t.id
+			where t.deleted_at is not null
+			${scopedIds ? `and t.id in (${placeholders(scopedIds)})` : ""}
+		)
+		update tweets set deleted_at=ranked.deleted_at,
+			deletion_source=ranked.deletion_source, deletion_reason=ranked.deletion_reason
+		from ranked join tweet_revisions member on member.root_tweet_id=ranked.root_tweet_id
+		where ranked.position=1 and tweets.id=member.revision_id
 	`);
-	for (const [rootTweetId, deletion] of deletionByRoot) {
-		for (const revisionId of membersByRoot.get(rootTweetId) ?? []) {
-			propagateDeletion.run(
-				deletion.deleted_at,
-				deletion.deletion_source,
-				deletion.deletion_reason,
-				revisionId,
-			);
-		}
-	}
-	deletedTweets = db
-		.prepare(`
-			select id, deleted_at, deletion_source, deletion_reason
-			from tweets
-			where deleted_at is not null
-			${scopedIds ? `and id in (${placeholders(scopedIds)})` : ""}
-		`)
-		.all(...(scopedIds ?? [])) as DeletedTweetRow[];
+	propagate.run(...(scopedIds ?? []));
+	const deletedTweets = db
+		.prepare(deletedSql)
+		.iterate(...(scopedIds ?? [])) as Iterable<DeletedTweetRow>;
 	for (const tweet of deletedTweets) {
 		tombstoneTweetSubordinates(db, {
 			tweetId: tweet.id,
@@ -648,11 +613,4 @@ export function reconcileTweetTombstones(
 		db.exec(cleanupFtsSql);
 		db.exec(cleanupLinksSql);
 	}
-}
-
-function deletionAttributionScore(tweet: DeletedTweetRow) {
-	return (
-		Number(tweet.deletion_source !== null) +
-		Number(tweet.deletion_reason !== null)
-	);
 }

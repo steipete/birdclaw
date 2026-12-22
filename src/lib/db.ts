@@ -164,12 +164,16 @@ export function refreshReadDatabasePoolAfterBulkWrite(db: Database) {
 	readDbIndex = 0;
 	for (const reader of readers) closeDatabaseIgnoringErrors(reader);
 
+	requestPassiveCheckpoint(db);
+	return true;
+}
+
+export function requestPassiveCheckpoint(db: Database) {
 	try {
 		db.exec("pragma wal_checkpoint(passive)");
 	} catch {
-		// The import is already committed; a busy external reader may delay cleanup.
+		// Another reader or a read-only connection can defer WAL cleanup.
 	}
-	return true;
 }
 
 export function getStrictReadDb() {

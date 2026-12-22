@@ -176,15 +176,17 @@ describe("x profile sync helpers", () => {
 
 	it("reserves colliding legacy handles across incoming rows without guessing identities", () => {
 		const db = makeTempHome();
-		const { rows, legacyProfileMergePlans } = reconcileBackupProfileRows({
+		const prepared = reconcileBackupProfileRows({
 			db,
-			profileRows: [
+			scratch: db,
+			profileRows: () => [
 				{ id: "profile_friend", handle: "friend", raw_json: "{}" },
 				{ id: "profile_other_friend", handle: "FRIEND", raw_json: "{}" },
 				{ id: "profile_unique", handle: "unique_friend", raw_json: "{}" },
 			],
 			profileSnapshotRows: [],
 		});
+		const rows = [...prepared.rows];
 		expect(rows).toEqual([
 			{
 				id: "profile_friend",
@@ -199,7 +201,7 @@ describe("x profile sync helpers", () => {
 			{ id: "profile_unique", handle: "unique_friend", raw_json: "{}" },
 		]);
 		expect(new Set(rows.map((row) => row.handle)).size).toBe(3);
-		for (const plan of legacyProfileMergePlans)
+		for (const plan of prepared.legacyProfileMergePlans)
 			expect(plan.externalUserId).toBeUndefined();
 	});
 
@@ -217,7 +219,8 @@ describe("x profile sync helpers", () => {
 
 			const [prepared] = reconcileBackupProfileRows({
 				db,
-				profileRows: [
+				scratch: db,
+				profileRows: () => [
 					{
 						id: "profile_user_4242",
 						handle: "stale_handle",
