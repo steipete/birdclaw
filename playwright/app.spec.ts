@@ -245,6 +245,29 @@ test("searches saved likes and bookmarks", async ({ page }) => {
 	await expect(bookmarkCards.filter({ hasText: "local-first" })).toHaveCount(1);
 });
 
+for (const route of ["/inbox", "/links"]) {
+	test(`keeps ${route} within a narrow viewport`, async ({ page }) => {
+		await page.setViewportSize({ width: 390, height: 844 });
+		await page.goto(route);
+		const card = page.locator("article").first();
+		await expect(card).toBeVisible();
+		if (route === "/links") {
+			await card
+				.getByRole("link", { name: /^Open @/ })
+				.first()
+				.focus();
+		}
+		for (const width of [390, 320]) {
+			await page.setViewportSize({ width, height: 844 });
+			const overflow = await page.evaluate(() => {
+				const root = document.documentElement;
+				return root.scrollWidth - root.clientWidth;
+			});
+			expect(overflow).toBeLessThanOrEqual(0);
+		}
+	});
+}
+
 test("browses link insights across links, videos, filters, and comments", async ({
 	page,
 }) => {

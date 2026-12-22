@@ -106,7 +106,7 @@ function SharerStrip({ item }: { item: LinkInsightItem }) {
 	}
 
 	return (
-		<div className="group/sharers relative z-10 inline-flex items-center gap-1 hover:z-50 focus-within:z-50">
+		<div className="group/sharers z-10 inline-flex flex-wrap items-center gap-1 hover:z-50 focus-within:z-50 lg:relative">
 			<div className="flex -space-x-2">
 				{visible.slice(0, 4).map((profile) => (
 					<a
@@ -143,7 +143,7 @@ function SharerStrip({ item }: { item: LinkInsightItem }) {
 					+{formatCompactNumber(hidden)}
 				</span>
 			) : null}
-			<div className="pointer-events-none absolute left-0 top-[calc(100%+8px)] z-[80] grid w-[280px] translate-y-1 gap-2 rounded-2xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3 opacity-0 shadow-[0_8px_28px_var(--shadow-strong)] transition-all duration-150 group-hover/sharers:pointer-events-auto group-hover/sharers:translate-y-0 group-hover/sharers:opacity-100 group-focus-within/sharers:pointer-events-auto group-focus-within/sharers:translate-y-0 group-focus-within/sharers:opacity-100">
+			<div className="pointer-events-none absolute left-0 top-[calc(100%+8px)] z-[80] grid w-[280px] max-lg:max-w-full translate-y-1 gap-2 rounded-2xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3 opacity-0 shadow-[0_8px_28px_var(--shadow-strong)] transition-all duration-150 group-hover/sharers:pointer-events-auto group-hover/sharers:translate-y-0 group-hover/sharers:opacity-100 group-focus-within/sharers:pointer-events-auto group-focus-within/sharers:translate-y-0 group-focus-within/sharers:opacity-100">
 				<div className="flex items-center gap-2 text-[13px] font-bold text-[var(--ink)]">
 					<Users className="size-4" />
 					<span>{formatCompactNumber(item.uniqueSharers)} sharers</span>
@@ -475,7 +475,7 @@ function LinkInsightRow({
 					<p className="mt-0.5 truncate text-[13px] text-[var(--ink-soft)]">
 						{itemSubtitle(item)}
 					</p>
-					<div className="mt-1 flex flex-wrap items-center gap-2 text-[13px] text-[var(--ink-soft)]">
+					<div className="relative mt-1 flex flex-wrap items-center gap-2 text-[13px] text-[var(--ink-soft)]">
 						<span>{item.host}</span>
 						<span>/</span>
 						<span>{formatCompactNumber(item.shareCount)} shares</span>
@@ -495,6 +495,11 @@ function LinkInsightRow({
 		</article>
 	);
 }
+
+const linkFilterClass = cx(
+	segmentedClass,
+	"max-w-full flex-wrap max-[420px]:rounded-2xl max-[420px]:[&>button]:px-2",
+);
 
 function LinksRoute() {
 	const search = Route.useSearch();
@@ -558,7 +563,7 @@ export function LinksRouteView({
 							value={search}
 						/>
 					</label>
-					<div className={segmentedClass}>
+					<div className={linkFilterClass}>
 						{(["links", "videos"] as const).map((value) => (
 							<button
 								key={value}
@@ -573,7 +578,7 @@ export function LinksRouteView({
 							</button>
 						))}
 					</div>
-					<div className={segmentedClass}>
+					<div className={linkFilterClass}>
 						{ranges.map((entry) => (
 							<button
 								key={entry.value}
@@ -588,7 +593,7 @@ export function LinksRouteView({
 							</button>
 						))}
 					</div>
-					<div className={segmentedClass}>
+					<div className={linkFilterClass}>
 						{(["all", "tweet", "dm"] as const).map((value) => (
 							<button
 								key={value}
@@ -603,7 +608,7 @@ export function LinksRouteView({
 							</button>
 						))}
 					</div>
-					<div className={segmentedClass}>
+					<div className={linkFilterClass}>
 						{(["rank", "recent", "comments"] as const).map((value) => (
 							<button
 								key={value}

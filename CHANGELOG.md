@@ -4,6 +4,7 @@
 
 - Reject blank `--account`, `--list`, `--list-id`, and `--participant` values before they can broaden a search or run a sync against the configured default.
 - Correct the sync, search and compose guides, including the multi-collection job and the behavior of disabled live writes.
+- Keep Inbox actions, Links filters and the list of sharers on screen at phone widths.
 
 ## 0.19.2 - 2026-12-22
 

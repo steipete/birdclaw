@@ -93,6 +93,8 @@ Open <http://localhost:3000>. The default lanes:
 - **Inbox** — let heuristics or OpenAI float likely-important items
 - **Blocks** — maintain a local-first account-scoped blocklist
 
+On narrow screens, Inbox scores and reply actions wrap below the sender or message details. In Links, focus a sharer to see the list of people who shared the link within the feed column.
+
 Click a feed card with a mouse or use its **Thread** action to read the archived conversation. On touchscreens, **Thread** opens the conversation; tapping plain text on any feed card dismisses the open thread without opening another. Links and text selection keep their normal behavior. If the lookup finds no other posts, the card shows **no threads** instead of an empty panel.
 
 Use **Permalink** on a post, quoted post, or individual reply to open

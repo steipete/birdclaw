@@ -58,7 +58,7 @@ export function InboxCard({
 				profileId={item.participant.id}
 			/>
 			<div className={feedRowBodyClass}>
-				<header className={feedRowHeaderClass}>
+				<header className={cx(feedRowHeaderClass, "flex-wrap")}>
 					<span className="flex min-w-0 items-center gap-1.5">
 						<span className={feedRowNameClass}>
 							{item.participant.displayName}
@@ -89,7 +89,7 @@ export function InboxCard({
 					<strong className="text-[var(--ink)]">{item.summary}</strong>
 					<p>{item.reasoning}</p>
 				</div>
-				<div className="mt-2 flex items-center justify-between gap-3 text-[13px] text-[var(--ink-soft)]">
+				<div className="mt-2 flex flex-wrap items-center justify-between gap-3 text-[13px] text-[var(--ink-soft)]">
 					<div className="flex flex-wrap items-center gap-2">
 						<span>{item.source}</span>
 						<span className={mutedDotClass} />
@@ -104,7 +104,7 @@ export function InboxCard({
 							{item.needsReply ? "open" : "replied"}
 						</span>
 					</div>
-					<div className="flex items-center gap-2">
+					<div className="ml-auto flex flex-wrap items-center gap-2">
 						<button
 							className={secondaryButtonClass}
 							hidden={readOnly}
