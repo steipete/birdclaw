@@ -7,7 +7,7 @@ description: "FTS5 search across archived and live-synced tweets and DMs."
 
 birdclaw indexes every tweet and DM in SQLite FTS5. Search runs locally, returns instantly, and works offline.
 
-Local `search tweets`, `search dms`, and `whois` require `--limit` to resolve to a non-negative safe integer. Zero and numeric spellings such as `+1`, `1e3`, and `0x10` remain accepted. Invalid values return a structured error and exit 1 before archive reads. `search links` retains its existing limit coercion.
+Local `search tweets`, `search dms`, and `whois` require `--limit` to resolve to a non-negative safe integer. Zero and numeric spellings such as `+1`, `1e3`, and `0x10` remain accepted. Numeric validation errors exit 1 before archive reads. Missing or blank arguments exit 2. Omit a filter to leave it unset or use the configured account.
 
 ## Search tweets
 
@@ -17,6 +17,8 @@ birdclaw search tweets "sync engine" --limit 20 --json
 ```
 
 Every result includes a snippet of the matching FTS5 fragment plus author, timestamp, canonical URL, reply state, and (for live-synced rows) cache freshness.
+
+`--resource` accepts `home`, `mentions`, `authored`, or `search`. Omit it for the home timeline. Unknown resource names exit 2.
 
 ### Date windows
 
@@ -55,8 +57,6 @@ birdclaw search tweets "local-first" --list-id 1234567890 --json
 ```
 
 `--list` matches a cached List name case-insensitively; ambiguous names fail and print the candidate ids. `--list-id` is exact. Both filters are offline: run `birdclaw sync lists` explicitly to refresh membership. `partial` or `inferred` membership remains searchable, but it may omit accounts not reached by the bounded sync.
-
-The CLI rejects empty and whitespace-only `--account`, `--list`, `--list-id`, and `--participant` values. Omit a flag to leave that filter unset or use the configured account.
 
 ### Author filter
 

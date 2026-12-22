@@ -58,7 +58,7 @@ Without `OPENAI_API_KEY`:
 
 ## Filters
 
-`--min-score` accepts finite numeric thresholds, including fractions. `--limit` must resolve to a non-negative safe integer; zero and numeric spellings such as `1e3` remain accepted. Invalid values return a structured error and exit 1 before backup refresh, scoring, or archive reads.
+`--min-score` accepts finite numeric thresholds, including fractions. Use `--min-score=-1` for a negative threshold. `--limit` must resolve to a non-negative safe integer. Zero and numeric spellings such as `1e3` remain accepted. Missing or blank values exit 2. Numeric validation errors exit 1 before backup refresh, scoring, or archive reads.
 
 - `--limit <n>` — max items to return
 - `--kind mentions|dms|mixed`

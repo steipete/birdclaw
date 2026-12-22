@@ -2,6 +2,8 @@
 
 ## 0.19.4 - Unreleased
 
+- Reject missing or blank CLI values and show help before running commands. Previously, `backup import "" --restore` could restore a backup from the working directory and delete local-only tweets.
+
 ## 0.19.3 - 2026-12-22
 
 **Highlights:** An empty `--account`, `--list`, `--list-id` or `--participant` (for example, from an unset shell variable) could show results from all accounts or sync the default account. Birdclaw now reports an error. This patch also fixes mobile layouts and includes Hono security fixes.

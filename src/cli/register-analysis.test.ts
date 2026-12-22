@@ -70,7 +70,6 @@ describe("pass13 real analysis command parsing", () => {
 		["discuss", "topic", "--mode", "bad"],
 		["discuss", "topic", "--limit", "0"],
 		["discuss", "topic", "--mode", "bird", "--pagination-token", "next"],
-		["discuss", "topic", "--mode", "xurl", "--pagination-token", "  "],
 		["profile-analyze", "@bad!handle"],
 		["profile-analyze", "   "],
 		["profile-analyze", "abcdefghijklmnop"],

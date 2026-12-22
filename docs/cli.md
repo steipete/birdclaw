@@ -28,9 +28,11 @@ birdclaw [global flags] <subcommand> [args]
 - `--version`
 - `--json`
 
-Global flags work before or after subcommands, for example `birdclaw --json db stats` and `birdclaw db stats --json`. Nested `--help` output includes the available global flags. Use `--` before positional values that start with a dash; a literal `--json` after that separator is data, not an output flag. Help and version requests always return text.
+Global flags work before or after subcommands, for example `birdclaw --json db stats` and `birdclaw db stats --json`. Anywhere before `--`, `--help` or `-h` shows the most specific command's help and exits 0 without running it, even where an option expects a value. `birdclaw help backup import` also works. Help and version requests always return text.
 
-Where supported, `--account`, `--list`, `--list-id`, and `--participant` require a nonblank value. An empty selector exits with code 1 before the command runs. Omit `--account` to use the configured default.
+Every supplied option value and positional argument must be nonblank. Missing values, `""`, whitespace alone and forms like `--repo=` exit 2 before account selection or archive access. Omit optional arguments to use defaults, for example omit `--account` to use the configured account.
+
+For an option value starting with a dash, use `=` as in `--runtime-arg=--no-env-file` or `--min-score=-1`. Put `--` before dash-prefixed positional arguments. For example, `birdclaw search tweets -- --help` searches for the literal text `--help`. A literal `--json` after the separator also stays data.
 
 ## Config precedence
 
@@ -75,7 +77,7 @@ birdclaw lists members [name]
 birdclaw import thread <tweet-id-or-url> --fxtwitter
 birdclaw import conversation <tweet-id-or-url> --fxtwitter
 birdclaw import profile <handle> --fxtwitter
-birdclaw search tweets <query>
+birdclaw search tweets [query]
 birdclaw search dms <query>
 birdclaw discuss <query>
 birdclaw today
@@ -148,7 +150,7 @@ birdclaw jobs install-bookmarks-launchd
 
 Account-capable commands accept `--account <username>` or a stored account ID. Set `accounts.default` in `config.json` for a reversible default; an explicit flag wins.
 
-Numeric flags are checked before account selection or command actions. Counts and limits require non-negative safe integers; command-specific positive minimums and caps still apply. Follower and score thresholds allow finite fractional values, and `--cache-ttl` allows non-negative fractional seconds. Blank values, `NaN`, infinity, negative counts, and fractional limits fail with a JSON error on stderr and exit code `1`.
+Numeric flags are checked before account selection or command actions. Counts and limits require non-negative safe integers. Command-specific positive minimums and caps still apply. Follower and score thresholds allow finite fractional values, and `--cache-ttl` allows non-negative fractional seconds. Values such as `NaN`, infinity, negative counts (`--limit=-1`) and fractional limits fail with a JSON error on stderr and exit code `1`.
 
 ### `show tweet|thread|dm`
 
@@ -464,7 +466,7 @@ tail -n 20 ~/.birdclaw/audit/bookmarks-sync.jsonl | jq .
 birdclaw --json jobs install-bookmarks-launchd --program /opt/homebrew/bin/birdclaw
 ```
 
-### `search tweets <query>`
+### `search tweets [query]`
 
 Flags:
 
@@ -948,7 +950,7 @@ Successful output shapes are command-specific (objects or arrays). Progress and 
 
 - `0` success
 - `1` runtime failure
-- `2` parser usage errors (unknown command/option, missing arguments/options) and invalid port range; older command-specific validation paths use `1`
+- `2` parser usage errors (unknown command or option, missing or blank values, invalid choices) and invalid port range. Older command-specific validation paths use `1`.
 - `3` auth unavailable
 - `4` transport unavailable
 - `5` partial sync failure

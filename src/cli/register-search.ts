@@ -1,3 +1,4 @@
+import { Option } from "commander";
 import { backfillLinkIndex, searchLinks } from "#/lib/link-index";
 import { FxTwitterError, importSearchViaFxTwitter } from "#/lib/fxtwitter";
 import { fetchTweetMedia, formatMediaFetchResult } from "#/lib/media-fetch";
@@ -44,10 +45,10 @@ export function registerSearchCommands({
 
 	searchCommand
 		.command("tweets [query]")
-		.option(
-			"--resource <resource>",
-			"home, mentions, authored, or search",
-			"home",
+		.addOption(
+			new Option("--resource <resource>", "Timeline to search")
+				.choices(["home", "mentions", "authored", "search"])
+				.default("home"),
 		)
 		.option("--account <username>", "Account username or id")
 		.option("--author <handle>", "Only tweets from this author")
@@ -103,7 +104,7 @@ export function registerSearchCommands({
 					process.exitCode = 1;
 					return;
 				}
-				if (typeof query !== "string" || query.trim().length === 0) {
+				if (query === undefined) {
 					console.error(
 						JSON.stringify({
 							error: {
@@ -168,14 +169,7 @@ export function registerSearchCommands({
 					: "all";
 			print(
 				listTimelineItems({
-					resource:
-						options.resource === "mentions"
-							? "mentions"
-							: options.resource === "authored"
-								? "authored"
-								: options.resource === "search"
-									? "search"
-									: "home",
+					resource: options.resource,
 					account: options.account,
 					listAccountId: selectedList?.accountId,
 					listId: selectedList?.listId,

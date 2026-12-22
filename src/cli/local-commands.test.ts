@@ -1,12 +1,14 @@
 // @vitest-environment node
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runCliMain } from "../cli";
+import { exportBackup } from "../lib/backup";
 import { resetBirdclawPathsForTests } from "../lib/config";
 import { getNativeDb, resetDatabaseForTests } from "../lib/db";
 import { seedDemoData } from "../lib/seed";
+import { insertTestTweet } from "../test/test-home";
 
 let home: string;
 const log = vi.spyOn(console, "log").mockImplementation(() => {});
@@ -43,6 +45,51 @@ async function run(...args: string[]) {
 }
 
 describe("local CLI commands", () => {
+	it("never restores the working directory over local-only tweets for a blank repository", async () => {
+		const repo = path.join(home, "repo");
+		const db = getNativeDb({ seedDemoData: false });
+		await exportBackup({ repoPath: repo, db });
+		const tweet = insertTestTweet(db, { authorProfileId: "profile_amelia" });
+		const cwd = process.cwd();
+		try {
+			process.chdir(repo);
+			await run("backup", "import", "", "--restore");
+		} finally {
+			process.chdir(cwd);
+		}
+		expect(
+			getNativeDb({ seedDemoData: false })
+				.prepare("select text from tweets where id = ?")
+				.get(tweet.id),
+		).toEqual({ text: tweet.text });
+		expect(process.exitCode).toBe(2);
+		expect(log).not.toHaveBeenCalled();
+	});
+
+	it("shows installer help without writing a plist", async () => {
+		const dir = path.join(home, "agents");
+		const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+		try {
+			await run(
+				"jobs",
+				"install-account-launchd",
+				"--no-load",
+				"--launch-agents-dir",
+				dir,
+				"--label",
+				"--help",
+			);
+			expect(existsSync(dir)).toBe(false);
+			expect(stdout).toHaveBeenCalledWith(
+				expect.stringContaining("Usage: birdclaw jobs install-account-launchd"),
+			);
+			expect(process.exitCode).toBe(0);
+			expect(log).not.toHaveBeenCalled();
+		} finally {
+			stdout.mockRestore();
+		}
+	});
+
 	it("reads a tweet and a bounded thread from the archive", async () => {
 		const tweet = await run("show", "tweet", "tweet_001");
 		expect(tweet).toMatchObject({

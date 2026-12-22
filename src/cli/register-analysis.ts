@@ -204,11 +204,7 @@ export function registerAnalysisCommands({
 		if (mode !== "xurl") {
 			throw new CliInputError("--pagination-token requires --mode xurl");
 		}
-		const token = value.trim();
-		if (!token) {
-			throw new CliInputError("--pagination-token must not be empty");
-		}
-		return token;
+		return value.trim();
 	}
 
 	function buildSearchDiscussionOptions(
