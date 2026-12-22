@@ -60,7 +60,6 @@ import {
 } from "./effect-runtime";
 import { runSubprocessEffect, SubprocessError } from "./subprocess";
 import { acquireScheduledJobLockEffect } from "./scheduled-job";
-const BACKUP_SCHEMA_VERSION = 8;
 const MAX_SUPPORTED_BACKUP_SCHEMA_VERSION = 9;
 const MIN_SUPPORTED_BACKUP_SCHEMA_VERSION = 1;
 const DEFAULT_MAX_BACKUP_SHARD_BYTES = 48 * 1024 * 1024;
@@ -318,7 +317,6 @@ async function canonicalizeBackupRepoPath(repoPath: string) {
 }
 
 class FutureBackupSchemaError extends Error {}
-class BackupDowngradeError extends FutureBackupSchemaError {}
 
 function withBackupRepositoryLockEffect<A, E>(
 	repoPath: string,
@@ -349,10 +347,7 @@ function withBackupRepositoryLockEffect<A, E>(
 			() =>
 				Effect.gen(function* () {
 					// A newer writer may own the live generation and its recovery journal.
-					yield* readPreviousManifestEffect(
-						resolvedRepoPath,
-						intent !== "read",
-					);
+					yield* readPreviousManifestEffect(resolvedRepoPath);
 					yield* recoverBackupTransactionEffect(resolvedRepoPath);
 					return yield* use(resolvedRepoPath);
 				}),
@@ -403,7 +398,13 @@ function ensureBackupReadmeEffect(
 		);
 		yield* assertNoSymlinkAncestorEffect(repoPath, readmePath);
 		if (yield* trySync(() => existsSync(readmePath))) {
-			return;
+			// Refresh only the exact generated schema 8 template. Preserve custom READMEs.
+			const existing = yield* tryPromise(() => fs.readFile(readmePath));
+			if (
+				sha256(existing) !==
+				"7ce4d98b8129a5c44e022a9eeed6f46a6129b0209d25dd1d8e950ae936adfcbc"
+			)
+				return;
 		}
 		yield* tryPromise(() =>
 			durableWriteFile(
@@ -417,20 +418,24 @@ Private text backup for Birdclaw data. The committed files are canonical JSONL s
 \`\`\`text
 manifest.json
 data/accounts.jsonl
-data/profiles.jsonl
+data/v9/profiles/HH.jsonl
 data/profile_affiliations.jsonl
-data/profile_snapshots.jsonl
+data/v9/profile_snapshots/HH.jsonl
+data/v9/profile_snapshots/YYYY-MM-DD.observations.jsonl
 data/profile_bio_entities.jsonl
-data/tweets/YYYY.jsonl
-data/tweets/unknown.jsonl
+data/v9/tweets/YYYY-MM-DD.jsonl
+data/v9/tweets/YYYY-MM-DD.observations.jsonl
+data/v9/tweets/unknown-HH.jsonl
+data/v9/tweet_revisions/YYYY-MM-DD.jsonl
+data/v9/tweet_revisions/YYYY-MM-DD.observations.jsonl
 data/fxtwitter/fetches.jsonl
 data/fxtwitter/observations.jsonl
-data/timeline_edges/home.jsonl
-data/timeline_edges/mention.jsonl
-data/collections/likes.jsonl
-data/collections/bookmarks.jsonl
+data/v9/timeline_edges/home/YYYY-MM-DD.jsonl
+data/v9/timeline_edges/mention/YYYY-MM-DD.jsonl
+data/v9/collections/likes/YYYY-MM-DD.jsonl
+data/v9/collections/bookmarks/YYYY-MM-DD.jsonl
 data/dms/conversations.jsonl
-data/dms/YYYY.jsonl
+data/v9/dms/YYYY-MM-DD.jsonl
 data/links/url_expansions.jsonl
 data/links/occurrences.jsonl
 data/moderation/blocks.jsonl
@@ -443,8 +448,8 @@ data/lists/members.jsonl
 data/follow_events.jsonl
 \`\`\`
 
-Tweets are sharded by creation year. Collection-only tweets whose creation date is unknown live in \`data/tweets/unknown.jsonl\`. Timeline edges keep account-scoped home/mention membership separate from canonical tweet content. DMs are sharded by year and keep \`conversation_id\` in each row.
-Logical shards larger than 48 MiB are split into deterministic \`.part-0001.jsonl\` files so ordinary Git hosting remains usable without Git LFS.
+Schema 9 stores tweet/DM content in UTC-day shards under \`data/v9/\`, with frequently changing observation fields in separate observation-day files. Profiles, undated tweets and their edges use stable identifier hash buckets. Other tables retain their paths. Readers import schemas 1–8 too. Upgrade every reader and writer before exporting schema 9.
+Logical shards larger than 48 MiB still split into deterministic numbered part files.
 The links shard stores expanded short URLs and their source tweet/DM occurrences so linked-tweet search can be rebuilt without re-expanding every \`t.co\` URL.
 
 Never commit live tokens, browser cookies, raw SQLite WAL/SHM sidecars, or temporary cache files here.
@@ -479,18 +484,8 @@ function writeManifestEffect(
 
 function readPreviousManifestEffect(
 	repoPath: string,
-	publishing = false,
 ): Effect.Effect<BackupManifest | undefined, FutureBackupSchemaError> {
 	return readManifestEffect(repoPath).pipe(
-		Effect.flatMap((manifest) =>
-			publishing && manifest.schemaVersion > BACKUP_SCHEMA_VERSION
-				? Effect.fail(
-						new BackupDowngradeError(
-							`Cannot overwrite schema ${manifest.schemaVersion} with schema ${BACKUP_SCHEMA_VERSION}. Please upgrade birdclaw to publish here or export to a separate directory.`,
-						),
-					)
-				: Effect.succeed(manifest),
-		),
 		// Missing or partial manifests are recoverable during staged publication.
 		Effect.catchAll((error) =>
 			error instanceof FutureBackupSchemaError
@@ -560,6 +555,7 @@ function maybeCommitEffect({
 			"-C",
 			repoPath,
 			"rm",
+			"--quiet",
 			"--cached",
 			"--ignore-unmatch",
 			"--",
@@ -610,6 +606,8 @@ function maybeCommitEffect({
 						"-c",
 						"commit.gpgsign=false",
 						"commit",
+						// Daily shard summaries can overflow the subprocess output buffer.
+						"--quiet",
 						"-m",
 						message,
 					]);
@@ -1725,6 +1723,7 @@ function recoverBackupTransactionEffect(repoPath: string) {
 					"-C",
 					repoPath,
 					"rm",
+					"--quiet",
 					"--cached",
 					"-r",
 					"--ignore-unmatch",
@@ -2036,7 +2035,7 @@ function ensureBackupGitRepoEffect({
 			}
 			const fetchedCommit = initial.right;
 			if (fetchedCommit) {
-				yield* validateBackupCommitEffect(repoPath, fetchedCommit, publishing);
+				yield* validateBackupCommitEffect(repoPath, fetchedCommit);
 				yield* gitEffect([
 					"-C",
 					repoPath,
@@ -2149,15 +2148,11 @@ function fetchBackupRemoteEffect(repoPath: string) {
 	});
 }
 
-function validateBackupCommitEffect(
-	repoPath: string,
-	commit: string,
-	publishing: boolean,
-) {
+function validateBackupCommitEffect(repoPath: string, commit: string) {
 	return withBackupCandidateEffect(
 		repoPath,
 		commit,
-		{ publishing },
+		"complete",
 		() => Effect.void,
 	);
 }
@@ -2165,7 +2160,7 @@ function validateBackupCommitEffect(
 function withBackupCandidateEffect<A>(
 	repoPath: string,
 	commit: string,
-	scope: { publishing: boolean; manifestOnly?: boolean },
+	scope: "manifest" | "complete",
 	use: (candidatePath: string) => Effect.Effect<A, unknown>,
 ) {
 	return Effect.gen(function* () {
@@ -2194,16 +2189,13 @@ function withBackupCandidateEffect<A>(
 					objectId: manifestId,
 					destination: resolveBackupFilePath(candidatePath, MANIFEST_PATH),
 				});
-				const manifest = yield* readPreviousManifestEffect(
-					candidatePath,
-					scope.publishing,
-				);
+				const manifest = yield* readPreviousManifestEffect(candidatePath);
 				if (!manifest)
 					return yield* Effect.fail(
 						new Error("Fetched backup commit is invalid: unreadable manifest"),
 					);
 			}
-			if (scope.manifestOnly) {
+			if (scope === "manifest") {
 				if (!manifestId && !(yield* isStarterCommitEffect(repoPath, commit)))
 					return yield* Effect.fail(
 						new Error(
@@ -2456,7 +2448,7 @@ function reconcileBackupGitHistoryEffect(
 				yield* withBackupCandidateEffect(
 					repoPath,
 					remoteCommit,
-					{ publishing, manifestOnly: true },
+					"manifest",
 					() => Effect.void,
 				);
 				return { pulled: false, pushOnly: false };
@@ -2467,7 +2459,7 @@ function reconcileBackupGitHistoryEffect(
 				baseline.commit === remoteCommit &&
 				(yield* isStarterCommitEffect(repoPath, remoteCommit));
 			if (!starterCommit) {
-				yield* validateBackupCommitEffect(repoPath, remoteCommit, true);
+				yield* validateBackupCommitEffect(repoPath, remoteCommit);
 			}
 			if (pendingPush.receipt.remoteBranch.kind === "commit") {
 				const observedRemoteIsAncestor = yield* gitSucceedsEffect([
@@ -2488,7 +2480,7 @@ function reconcileBackupGitHistoryEffect(
 			}
 			return { pulled: false, pushOnly: true, pendingPush };
 		}
-		yield* validateBackupCommitEffect(repoPath, remoteCommit, publishing);
+		yield* validateBackupCommitEffect(repoPath, remoteCommit);
 		if (!localIsAncestor) {
 			return yield* Effect.fail(
 				new Error(
@@ -2506,7 +2498,14 @@ function reconcileBackupGitHistoryEffect(
 			));
 		if (partial && !publishing)
 			return { pulled: true, pushOnly: false, replicaCommit: remoteCommit };
-		yield* gitEffect(["-C", repoPath, "merge", "--ff-only", remoteCommit]);
+		yield* gitEffect([
+			"-C",
+			repoPath,
+			"merge",
+			"--ff-only",
+			"--no-stat",
+			remoteCommit,
+		]);
 		if (pendingPush) yield* removePendingBackupPushReceiptEffect(pendingPush);
 		// A full sync republishes the descendant to a lagging destination even when the export is unchanged.
 		return {
@@ -2630,7 +2629,7 @@ function checkBackupPushDestinationEffect(
 		yield* withBackupCandidateEffect(
 			repoPath,
 			tip.commit,
-			{ publishing: true, manifestOnly: true },
+			"manifest",
 			() => Effect.void,
 		);
 		return tip.commit;
@@ -2661,9 +2660,7 @@ function otherDestinationsHaveCommitEffect(
 		return true;
 	}).pipe(
 		Effect.catchAll((error) =>
-			!publishing &&
-			(error instanceof BackupGitCommandError ||
-				error instanceof BackupDowngradeError)
+			!publishing && error instanceof BackupGitCommandError
 				? Effect.succeed(undefined)
 				: Effect.fail(error),
 		),
@@ -2767,7 +2764,6 @@ function retryPendingBackupPushEffect(
 	},
 ) {
 	return Effect.gen(function* () {
-		yield* readPreviousManifestEffect(repoPath, true);
 		const targets = yield* checkBackupPushDestinationsEffect(repoPath);
 		yield* pushBackupHeadEffect(repoPath);
 		for (const { target } of targets) {
@@ -2881,10 +2877,8 @@ function exportBackupUnlockedEffect({
 			yield* gitEffect(["-C", resolvedRepoPath, "init"]);
 		}
 		const database = db ?? (yield* trySync(() => openBackupDatabase()));
-		const previousManifest = yield* readPreviousManifestEffect(
-			resolvedRepoPath,
-			true,
-		);
+		const previousManifest =
+			yield* readPreviousManifestEffect(resolvedRepoPath);
 		const transactionRoot =
 			yield* getBackupTransactionRootEffect(resolvedRepoPath);
 		const stagingPath = yield* tryPromise(() =>
@@ -2920,7 +2914,7 @@ function exportBackupUnlockedEffect({
 			const backupHash = yield* trySync(() => computeBackupHash(files));
 			const manifest: BackupManifest = {
 				app: "birdclaw",
-				schemaVersion: BACKUP_SCHEMA_VERSION,
+				schemaVersion: MAX_SUPPORTED_BACKUP_SCHEMA_VERSION,
 				generatedAt:
 					previousManifest?.backupHash === backupHash
 						? previousManifest.generatedAt
@@ -3247,7 +3241,7 @@ function syncBackupUnlockedEffect({
 			resolvedRepoPath,
 			true,
 		);
-		const manifest = yield* readPreviousManifestEffect(resolvedRepoPath, true);
+		const manifest = yield* readPreviousManifestEffect(resolvedRepoPath);
 		const revisions = { connected: false };
 		const checked = yield* assertCurrentManifestValidEffect(
 			resolvedRepoPath,
@@ -3522,7 +3516,7 @@ function updateBackupFromGitUnlockedEffect({
 			? yield* withBackupCandidateEffect(
 					resolvedRepoPath,
 					history.replicaCommit,
-					{ publishing: false },
+					"complete",
 					importGeneration,
 				)
 			: yield* importGeneration(resolvedRepoPath);

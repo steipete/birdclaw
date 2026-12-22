@@ -1,3 +1,6 @@
+import { withBackupScratch } from "./backup-input";
+import { partitionedBackupTable } from "./backup-layout";
+import { createPartitionWriter } from "./backup-partitions";
 import { createHash } from "node:crypto";
 import { closeSync, constants, openSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
@@ -81,7 +84,12 @@ function newPart(stagingPath: string, number: number) {
 
 type Part = ReturnType<typeof newPart>;
 
-function stageShards(db: Database, stagingPath: string, maxBytes: number) {
+function stageShards(
+	db: Database,
+	scratch: Database,
+	stagingPath: string,
+	maxBytes: number,
+) {
 	const shards = new Map<string, { parts: Part[]; rows: number }>();
 	let partCount = 0;
 	// Only the active part buffers bytes. Non-contiguous years (notably
@@ -135,17 +143,22 @@ function stageShards(db: Database, stagingPath: string, maxBytes: number) {
 		part.hash.update(line);
 	}
 
+	const partitions = createPartitionWriter(db, scratch);
 	db.readTransaction(() => {
 		for (const codec of BACKUP_TABLE_CODECS) {
 			for (const raw of db.prepare(codec.exportSql).iterate()) {
 				const row = toJsonRecord(raw as Record<string, unknown>);
-				append(codec.shardPath(row), row);
+				if (partitionedBackupTable(codec.name))
+					partitions.stage(codec.name, row);
+				else append(codec.shardPath(row), row);
 			}
 		}
 	})();
 	requestPassiveCheckpoint(db);
+	partitions.drain(append);
 	flush();
-	return [...shards.entries()].sort(([a], [b]) => a.localeCompare(b));
+	// Hash buckets such as aa and ab must sort identically in every locale.
+	return [...shards.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
 export function writeBackupShardsEffect(
@@ -157,7 +170,9 @@ export function writeBackupShardsEffect(
 		const data = path.join(stagingPath, "data");
 		yield* assertNoSymlinkAncestorEffect(stagingPath, data);
 		yield* assertBackupPathInsideRealRootEffect(stagingPath, data);
-		const shards = yield* trySync(() => stageShards(db, stagingPath, maxBytes));
+		const shards = yield* withBackupScratch((scratch) =>
+			trySync(() => stageShards(db, scratch, stagingPath, maxBytes)),
+		);
 		// Release the WAL snapshot before syncing files, validation or publication.
 		const files: BackupFileManifest[] = [];
 		for (const [logicalPath, { parts }] of shards) {

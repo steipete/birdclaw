@@ -2,6 +2,7 @@
 
 ## 0.19.2 - Unreleased
 
+- Reduce Git backup churn with schema 9 daily shards and separate observations. Upgrade every reader before exporting. Thanks @joshp123 (#268).
 - Preserve a member’s previous affiliation label when two organization aliases merge (#284).
 - Speed up daily `backup sync` by skipping an already applied backup and avoiding redundant writes while still publishing local changes.
 

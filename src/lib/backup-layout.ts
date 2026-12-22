@@ -1,5 +1,6 @@
 import type { Database } from "./sqlite";
-import type { BackupJsonRecord } from "./backup-table-codecs";
+import { createHash } from "node:crypto";
+import type { BackupJsonRecord, BackupJsonValue } from "./backup-table-codecs";
 
 type Layout = {
 	table: string;
@@ -54,6 +55,34 @@ const byTable = new Map(
 );
 const prefix = "data/v9/";
 
+function bucket(value: BackupJsonValue | undefined) {
+	return createHash("sha256")
+		.update(String(value ?? ""))
+		.digest("hex")
+		.slice(0, 2);
+}
+
+function day(value: BackupJsonValue | undefined) {
+	if (typeof value !== "string") return undefined;
+	// Legacy dates and SQLite timestamps without an offset use UTC on every machine.
+	const match =
+		/^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?) ?(Z|[+-]\d{2}:?\d{2})?)?$/iu.exec(
+			value.trim(),
+		);
+	if (!match || match[1].startsWith("1970-")) return undefined;
+	const [, date, clock = "00:00:00", zone = "Z"] = match;
+	const midnight = Date.parse(`${date}T00:00:00Z`);
+	if (
+		!Number.isFinite(midnight) ||
+		new Date(midnight).toISOString().slice(0, 10) !== date
+	)
+		return undefined;
+	const time = Date.parse(`${date}T${clock}${zone.toUpperCase()}`);
+	if (!Number.isFinite(time)) return undefined;
+	const utcDay = new Date(time).toISOString().slice(0, 10);
+	return /^\d{4}-\d{2}-\d{2}$/u.test(utcDay) ? utcDay : undefined;
+}
+
 function key(row: BackupJsonRecord, layout: Layout) {
 	return JSON.stringify(
 		layout.keys.map((field) => {
@@ -94,6 +123,47 @@ export function parseBackupLayoutPath(path: string) {
 		throw new Error(`Invalid schema-9 backup path: ${path}`);
 	}
 	return { ...layout, observation, kind };
+}
+
+export function partitionBackupRow(
+	table: string,
+	row: BackupJsonRecord,
+	createdAt: BackupJsonValue | undefined,
+	observedAt: string | undefined,
+) {
+	const layout = byTable.get(table)!;
+	const identity = key(row, layout);
+	const id = row.tweet_id ?? row.revision_id ?? row.id;
+	const partition =
+		layout.partition === "profile"
+			? bucket(row.profile_id ?? row.id)
+			: (day(createdAt) ?? `unknown-${bucket(id)}`);
+	const kind = layout.kinds
+		? `${layout.kinds.includes(String(row.kind)) ? row.kind : "unknown"}/`
+		: "";
+	const base = `${prefix}${layout.alias}/${kind}`;
+
+	const parts = [{ path: `${base}${partition}.jsonl`, value: row }];
+	if (!layout.observations) return { identity, parts };
+	const body: BackupJsonRecord = {};
+	const observation: BackupJsonRecord = {};
+	for (const field of layout.keys) observation[field] = row[field];
+	for (const [field, value] of Object.entries(row)) {
+		(layout.observations.includes(field) ? observation : body)[field] = value;
+	}
+	const clock =
+		row.last_seen_at ??
+		row.updated_at ??
+		row.observed_at ??
+		observedAt ??
+		row.created_at;
+
+	parts[0].value = body;
+	parts.push({
+		path: `${base}${day(clock) ?? "unknown"}.observations.jsonl`,
+		value: observation,
+	});
+	return { identity, parts };
 }
 
 function checkedKey(
