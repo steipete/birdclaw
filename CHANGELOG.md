@@ -1,6 +1,12 @@
 # CHANGELOG
 
-## 0.18.2 - Unreleased
+## 0.19.1 - Unreleased
+
+## 0.19.0 - 2026-12-21
+
+**Highlights:** Read schema 9 backups and keep local research private on pull-only replicas.
+
+**If you share a backup across machines, upgrade every machine to 0.19.0 now.** This release still writes schema 8. The next release will write schema 9, which versions before 0.19.0 cannot read.
 
 - Import schema 9 backups while continuing to export schema 8, and set `backup.readOnly` for pull-only replicas that keep local research private. Thanks @joshp123 (#268).
 
