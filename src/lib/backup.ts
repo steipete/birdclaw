@@ -1,4 +1,9 @@
 import {
+	createBackupLayoutValidator,
+	parseBackupLayoutPath,
+	reassembleBackupRows,
+} from "./backup-layout";
+import {
 	syncDirectory,
 	durableMkdir,
 	durableMkdtemp,
@@ -27,7 +32,7 @@ import NativeSqliteDatabase, { type Database } from "./sqlite";
 import {
 	BACKUP_TABLE_CODECS,
 	adaptLegacyTweetState,
-	backupCodecForPath,
+	backupShardForPath,
 	buildBackupShardsFromRowSets,
 	countBackupFiles,
 	createBackupImportRows,
@@ -37,7 +42,7 @@ import {
 	type BackupJsonValue as JsonValue,
 } from "./backup-table-codecs";
 import {
-	getBirdclawConfig,
+	readBackupConfig,
 	getBirdclawPaths,
 	isReadOnlyDeployment,
 } from "./config";
@@ -69,6 +74,7 @@ import {
 import { resolveLiveSyncAccount } from "./live-sync-engine";
 
 const BACKUP_SCHEMA_VERSION = 8;
+const MAX_SUPPORTED_BACKUP_SCHEMA_VERSION = 9;
 const MIN_SUPPORTED_BACKUP_SCHEMA_VERSION = 1;
 const DEFAULT_MAX_BACKUP_SHARD_BYTES = 48 * 1024 * 1024;
 const MANIFEST_PATH = "manifest.json";
@@ -170,6 +176,7 @@ export interface BackupAutoUpdateResult {
 }
 
 interface BackupAutoSyncState {
+	producerCommit?: string;
 	checkedAt?: string;
 	ok?: boolean;
 	error?: string;
@@ -249,11 +256,13 @@ function openBackupDatabase() {
 }
 
 function redactSecretUrl(value: string) {
-	return value.replace(
-		/([a-z][a-z0-9+.-]*:\/\/)([^/@:\s]+)(?::([^/@\s]+))?@/gi,
-		(_match, protocol: string, username: string, password?: string) =>
-			`${protocol}${username ? "REDACTED" : ""}${password ? ":REDACTED" : ""}@`,
-	);
+	return value
+		.replace(
+			/([a-z][a-z0-9+.-]*:\/\/)([^/@:\s]+)(?::([^/@\s]+))?@/gi,
+			(_match, protocol: string, username: string, password?: string) =>
+				`${protocol}${username ? "REDACTED" : ""}${password ? ":REDACTED" : ""}@`,
+		)
+		.replace(/([a-z][a-z0-9+.-]*:\/\/[^\s?#]*)[?#][^\s]*/giu, "$1?[REDACTED]");
 }
 
 function gitCommandError(args: readonly string[], cause: unknown) {
@@ -321,14 +330,20 @@ async function canonicalizeBackupRepoPath(repoPath: string) {
 	return path.join(await fs.realpath(existing), ...suffix);
 }
 
+class FutureBackupSchemaError extends Error {}
+class BackupDowngradeError extends FutureBackupSchemaError {}
+
 function withBackupRepositoryLockEffect<A, E>(
 	repoPath: string,
 	use: (resolvedRepoPath: string) => Effect.Effect<A, E, never>,
+	intent: "read" | "export" | "push" = "read",
 ): Effect.Effect<A, E | unknown, never> {
 	return Effect.gen(function* () {
 		const resolvedRepoPath = yield* tryPromise(() =>
 			canonicalizeBackupRepoPath(repoPath),
 		);
+		if (intent !== "read")
+			yield* tryPromise(() => assertBackupWritable(resolvedRepoPath, intent));
 		return yield* Effect.acquireUseRelease(
 			acquireScheduledJobLockEffect(
 				backupLockPath(resolvedRepoPath),
@@ -346,6 +361,11 @@ function withBackupRepositoryLockEffect<A, E>(
 			),
 			() =>
 				Effect.gen(function* () {
+					// A newer writer may own the live generation and its recovery journal.
+					yield* readPreviousManifestEffect(
+						resolvedRepoPath,
+						intent !== "read",
+					);
 					yield* recoverBackupTransactionEffect(resolvedRepoPath);
 					return yield* use(resolvedRepoPath);
 				}),
@@ -665,9 +685,24 @@ function writeManifestEffect(
 
 function readPreviousManifestEffect(
 	repoPath: string,
-): Effect.Effect<BackupManifest | undefined, never> {
+	publishing = false,
+): Effect.Effect<BackupManifest | undefined, FutureBackupSchemaError> {
 	return readManifestEffect(repoPath).pipe(
-		Effect.catchAll(() => Effect.succeed(undefined)),
+		Effect.flatMap((manifest) =>
+			publishing && manifest.schemaVersion > BACKUP_SCHEMA_VERSION
+				? Effect.fail(
+						new BackupDowngradeError(
+							`Cannot overwrite schema ${manifest.schemaVersion} with schema ${BACKUP_SCHEMA_VERSION}. Please upgrade birdclaw to publish here or export to a separate directory.`,
+						),
+					)
+				: Effect.succeed(manifest),
+		),
+		// Missing or partial manifests are recoverable during staged publication.
+		Effect.catchAll((error) =>
+			error instanceof FutureBackupSchemaError
+				? Effect.fail(error)
+				: Effect.succeed(undefined),
+		),
 	);
 }
 
@@ -1823,6 +1858,9 @@ function recoverBackupTransactionEffect(repoPath: string) {
 				value: journalValue,
 			}),
 		);
+		// Either copy can be the only manifest during an interrupted rename.
+		yield* readPreviousManifestEffect(journal.stagePath);
+		yield* readPreviousManifestEffect(journal.rollbackPath);
 		if (journal.state === "committed" || journal.state === "rolled_back") {
 			yield* tryPromise(() =>
 				cleanupBackupTransaction(journalPath, journal),
@@ -2089,11 +2127,13 @@ function ensureBackupGitRepoEffect({
 	repoPath,
 	remote,
 	adoptExistingGeneration = false,
+	publishing = false,
 	message = "archive: adopt birdclaw backup",
 }: {
 	repoPath: string;
 	remote?: string;
 	adoptExistingGeneration?: boolean;
+	publishing?: boolean;
 	message?: string;
 }) {
 	return Effect.gen(function* () {
@@ -2144,6 +2184,20 @@ function ensureBackupGitRepoEffect({
 			}
 		}
 
+		const hasOrigin =
+			Boolean(remote) ||
+			(yield* gitSucceedsEffect([
+				"-C",
+				repoPath,
+				"remote",
+				"get-url",
+				BACKUP_PUSH_REMOTE,
+			]));
+		const pushError =
+			publishing && hasOrigin
+				? yield* backupPushPreflightEffect(repoPath, true)
+				: undefined;
+
 		if (adoptExistingGeneration) {
 			if (remote) {
 				const remoteBranch = yield* observeBackupRemoteBranchEffect(repoPath);
@@ -2168,35 +2222,25 @@ function ensureBackupGitRepoEffect({
 					),
 				);
 			}
-			return { adoptedCommit: commitResult.commit };
+			return { pushError, adoptedCommit: commitResult.commit };
 		}
 
-		if (remote && !(yield* hasGitCommitsEffect(repoPath))) {
-			const remoteMain = yield* gitEffect([
-				"-C",
-				repoPath,
-				"ls-remote",
-				"--heads",
-				"origin",
-				"main",
-			]);
-			if (remoteMain.stdout.trim()) {
-				yield* gitEffect([
-					"-C",
-					repoPath,
-					"fetch",
-					"--no-tags",
-					"origin",
-					"refs/heads/main",
-				]);
-				const { stdout } = yield* gitEffect([
-					"-C",
-					repoPath,
-					"rev-parse",
-					"FETCH_HEAD",
-				]);
-				const fetchedCommit = stdout.trim();
-				yield* validateBackupCommitEffect(repoPath, fetchedCommit);
+		if (hasOrigin && !(yield* hasGitCommitsEffect(repoPath))) {
+			const initial = yield* Effect.either(fetchBackupRemoteEffect(repoPath));
+			if (Either.isLeft(initial)) {
+				if (
+					remote ||
+					!publishing ||
+					!(initial.left instanceof BackupGitCommandError)
+				)
+					return yield* Effect.fail(initial.left);
+				// An existing, empty checkout can still save its first local commit offline.
+				yield* gitEffect(["-C", repoPath, "checkout", "-B", "main"]);
+				return { pushError: initial.left, adoptedCommit: undefined };
+			}
+			const fetchedCommit = initial.right;
+			if (fetchedCommit) {
+				yield* validateBackupCommitEffect(repoPath, fetchedCommit, publishing);
 				yield* gitEffect([
 					"-C",
 					repoPath,
@@ -2219,14 +2263,14 @@ function ensureBackupGitRepoEffect({
 					"--set-upstream-to=origin/main",
 					"main",
 				]);
-				return { adoptedCommit: undefined };
+				return { pushError, adoptedCommit: undefined };
 			}
 		}
 
 		if (!(yield* hasGitCommitsEffect(repoPath))) {
 			yield* gitEffect(["-C", repoPath, "checkout", "-B", "main"]);
 		}
-		return { adoptedCommit: undefined };
+		return { pushError, adoptedCommit: undefined };
 	});
 }
 
@@ -2237,14 +2281,18 @@ function gitSucceedsEffect(args: string[]) {
 	);
 }
 
-function observeBackupRemoteBranchEffect(repoPath: string) {
+function observeBackupRemoteBranchEffect(
+	repoPath: string,
+	target = BACKUP_PUSH_REMOTE,
+) {
 	return Effect.gen(function* () {
 		const { stdout } = yield* gitEffect([
 			"-C",
 			repoPath,
 			"ls-remote",
 			"--heads",
-			BACKUP_PUSH_REMOTE,
+			"--",
+			target,
 			BACKUP_PUSH_REMOTE_REF,
 		]);
 		const lines = stdout.split("\n").filter(Boolean);
@@ -2285,16 +2333,16 @@ function fetchBackupRemoteEffect(repoPath: string) {
 			Effect.catchAll(() => Effect.succeed(false)),
 		);
 		if (!remote) return undefined;
-		const remoteHead = yield* gitEffect([
+		const remoteHead = yield* observeBackupRemoteBranchEffect(repoPath);
+		if (remoteHead.kind === "absent") return undefined;
+		yield* gitEffect([
 			"-C",
 			repoPath,
-			"ls-remote",
-			"--heads",
+			"fetch",
+			"--no-tags",
 			"origin",
-			"main",
+			BACKUP_PUSH_REMOTE_REF,
 		]);
-		if (!remoteHead.stdout.trim()) return undefined;
-		yield* gitEffect(["-C", repoPath, "fetch", "origin", "main"]);
 		const { stdout } = yield* gitEffect([
 			"-C",
 			repoPath,
@@ -2305,21 +2353,74 @@ function fetchBackupRemoteEffect(repoPath: string) {
 	});
 }
 
-function validateBackupCommitEffect(repoPath: string, commit: string) {
+function validateBackupCommitEffect(
+	repoPath: string,
+	commit: string,
+	publishing: boolean,
+) {
+	return withBackupCandidateEffect(
+		repoPath,
+		commit,
+		{ publishing },
+		() => Effect.void,
+	);
+}
+
+function withBackupCandidateEffect<A>(
+	repoPath: string,
+	commit: string,
+	scope: { publishing: boolean; manifestOnly?: boolean },
+	use: (candidatePath: string) => Effect.Effect<A, unknown>,
+) {
 	return Effect.gen(function* () {
 		const transactionRoot = yield* getBackupTransactionRootEffect(repoPath);
 		const candidatePath = yield* tryPromise(() =>
 			durableMkdtemp(path.join(transactionRoot, "candidate-")),
 		);
 		return yield* Effect.gen(function* () {
-			const { stdout } = yield* gitEffect([
+			// A future format may use a completely different data tree.
+			const { stdout: manifestEntry } = yield* gitEffect([
 				"-C",
 				repoPath,
 				"ls-tree",
-				"-r",
 				"-z",
 				commit,
+				"--",
+				MANIFEST_PATH,
 			]);
+			const manifestId =
+				/^100(?:644|755) blob ([0-9a-f]{40,64})\tmanifest\.json\x00$/iu.exec(
+					manifestEntry,
+				)?.[1];
+			if (manifestId) {
+				yield* streamGitBlobToFileEffect({
+					repoPath,
+					objectId: manifestId,
+					destination: resolveBackupFilePath(candidatePath, MANIFEST_PATH),
+				});
+				const manifest = yield* readPreviousManifestEffect(
+					candidatePath,
+					scope.publishing,
+				);
+				if (!manifest)
+					return yield* Effect.fail(
+						new Error("Fetched backup commit is invalid: unreadable manifest"),
+					);
+			}
+			if (scope.manifestOnly) {
+				if (!manifestId && !(yield* isStarterCommitEffect(repoPath, commit)))
+					return yield* Effect.fail(
+						new Error(
+							"Fetched backup commit is invalid: missing or non-file manifest",
+						),
+					);
+				return yield* use(candidatePath);
+			}
+			// Daily shards can exceed the default one-megabyte subprocess buffer.
+			const { stdout } = yield* gitEffect(
+				["-C", repoPath, "ls-tree", "-r", "-z", commit],
+				{ maxBufferBytes: 64 * 1024 * 1024 },
+			);
 			const treeEntries = stdout
 				.split("\0")
 				.filter(Boolean)
@@ -2378,20 +2479,17 @@ function validateBackupCommitEffect(repoPath: string, commit: string) {
 					);
 				}
 			}
+			const materialize = (entry: (typeof managedEntries)[number]) =>
+				streamGitBlobToFileEffect({
+					repoPath,
+					objectId: entry.objectId,
+					destination: resolveBackupFilePath(candidatePath, entry.relativePath),
+				});
 			yield* Effect.forEach(
-				managedEntries,
-				(entry) =>
-					Effect.gen(function* () {
-						const fullPath = resolveBackupFilePath(
-							candidatePath,
-							entry.relativePath,
-						);
-						yield* streamGitBlobToFileEffect({
-							repoPath,
-							objectId: entry.objectId,
-							destination: fullPath,
-						});
-					}),
+				managedEntries.filter(
+					(entry) => !manifestId || entry.relativePath !== MANIFEST_PATH,
+				),
+				materialize,
 				{ concurrency: 8 },
 			);
 			const validation = yield* validateBackupEffect(candidatePath);
@@ -2403,7 +2501,7 @@ function validateBackupCommitEffect(repoPath: string, commit: string) {
 				);
 			}
 			yield* assertManagedDataInventoryEffect(candidatePath);
-			return validation;
+			return yield* use(candidatePath);
 		}).pipe(
 			Effect.ensuring(
 				tryPromise(async () => {
@@ -2419,7 +2517,35 @@ function validateBackupCommitEffect(repoPath: string, commit: string) {
 	});
 }
 
-function reconcileBackupGitHistoryEffect(repoPath: string) {
+function isStarterCommitEffect(repoPath: string, commit: string) {
+	return Effect.gen(function* () {
+		const { stdout } = yield* gitEffect([
+			"-C",
+			repoPath,
+			"ls-tree",
+			"-z",
+			commit,
+			"--",
+			MANIFEST_PATH,
+			DATA_DIR,
+		]);
+		if (stdout) return false;
+		return yield* gitSucceedsEffect([
+			"-C",
+			repoPath,
+			"merge-base",
+			"--is-ancestor",
+			commit,
+			"HEAD",
+		]);
+	});
+}
+
+function reconcileBackupGitHistoryEffect(
+	repoPath: string,
+	publishing = false,
+	appliedBackupHash?: string,
+) {
 	return Effect.gen(function* () {
 		if (
 			!(yield* isGitRepoEffect(repoPath)) ||
@@ -2428,6 +2554,18 @@ function reconcileBackupGitHistoryEffect(repoPath: string) {
 			return { pulled: false, pushOnly: false };
 		}
 		const pendingPush = yield* readPendingBackupPushReceiptEffect(repoPath);
+		const readOnly = yield* trySync(
+			() => readBackupConfig()?.readOnly === true,
+		);
+		// Keep pending receipts independent of the replica's current origin.
+		if (pendingPush && readOnly) {
+			const commit = yield* fetchBackupRemoteEffect(repoPath);
+			return {
+				pulled: Boolean(commit),
+				pushOnly: false,
+				replicaCommit: commit ?? null,
+			};
+		}
 		if (pendingPush) {
 			const remoteIdentity = yield* currentBackupRemoteIdentityEffect(repoPath);
 			if (
@@ -2454,6 +2592,18 @@ function reconcileBackupGitHistoryEffect(repoPath: string) {
 		}
 		const remoteCommit = yield* fetchBackupRemoteEffect(repoPath);
 		if (!remoteCommit) {
+			if (
+				readOnly &&
+				(yield* gitSucceedsEffect([
+					"-C",
+					repoPath,
+					"remote",
+					"get-url",
+					BACKUP_PUSH_REMOTE,
+				]))
+			) {
+				return { pulled: false, pushOnly: false, replicaCommit: null };
+			}
 			if (pendingPush) {
 				if (pendingPush.receipt.remoteBranch.kind === "absent") {
 					return { pulled: false, pushOnly: true, pendingPush };
@@ -2468,10 +2618,26 @@ function reconcileBackupGitHistoryEffect(repoPath: string) {
 		}
 		if (headCommit === remoteCommit) {
 			if (pendingPush) {
+				// Git may have published to origin before another destination rejected the push.
+				const confirmed = yield* otherDestinationsHaveCommitEffect(
+					repoPath,
+					headCommit,
+					publishing,
+				);
+				if (confirmed === undefined) return { pulled: false, pushOnly: false };
+				if (!confirmed) return { pulled: false, pushOnly: true, pendingPush };
 				yield* removePendingBackupPushReceiptEffect(pendingPush);
 			}
 			return { pulled: false, pushOnly: false };
 		}
+		const localIsAncestor = yield* gitSucceedsEffect([
+			"-C",
+			repoPath,
+			"merge-base",
+			"--is-ancestor",
+			"HEAD",
+			remoteCommit,
+		]);
 		const remoteIsAncestor = yield* gitSucceedsEffect([
 			"-C",
 			repoPath,
@@ -2480,8 +2646,33 @@ function reconcileBackupGitHistoryEffect(repoPath: string) {
 			remoteCommit,
 			"HEAD",
 		]);
+		// On the first check the checkout itself is our only baseline.
+		if (
+			!localIsAncestor &&
+			readOnly &&
+			(!remoteIsAncestor || appliedBackupHash)
+		) {
+			return { pulled: true, pushOnly: false, replicaCommit: remoteCommit };
+		}
 		if (remoteIsAncestor) {
-			if (!pendingPush) return { pulled: false, pushOnly: false };
+			if (!pendingPush) {
+				// A first export may be based on a starter commit with no backup data.
+				yield* withBackupCandidateEffect(
+					repoPath,
+					remoteCommit,
+					{ publishing, manifestOnly: true },
+					() => Effect.void,
+				);
+				return { pulled: false, pushOnly: false };
+			}
+			const baseline = pendingPush.receipt.remoteBranch;
+			const starterCommit =
+				baseline.kind === "commit" &&
+				baseline.commit === remoteCommit &&
+				(yield* isStarterCommitEffect(repoPath, remoteCommit));
+			if (!starterCommit) {
+				yield* validateBackupCommitEffect(repoPath, remoteCommit, true);
+			}
 			if (pendingPush.receipt.remoteBranch.kind === "commit") {
 				const observedRemoteIsAncestor = yield* gitSucceedsEffect([
 					"-C",
@@ -2499,19 +2690,9 @@ function reconcileBackupGitHistoryEffect(repoPath: string) {
 					);
 				}
 			}
-			// A branch that appeared after an observed absence, or advanced after
-			// the failed push, is safe only as a validated fast-forward base.
-			yield* validateBackupCommitEffect(repoPath, remoteCommit);
 			return { pulled: false, pushOnly: true, pendingPush };
 		}
-		const localIsAncestor = yield* gitSucceedsEffect([
-			"-C",
-			repoPath,
-			"merge-base",
-			"--is-ancestor",
-			"HEAD",
-			remoteCommit,
-		]);
+		yield* validateBackupCommitEffect(repoPath, remoteCommit, publishing);
 		if (!localIsAncestor) {
 			return yield* Effect.fail(
 				new Error(
@@ -2519,19 +2700,197 @@ function reconcileBackupGitHistoryEffect(repoPath: string) {
 				),
 			);
 		}
-		yield* validateBackupCommitEffect(repoPath, remoteCommit);
-		if (pendingPush) {
-			// The fetched remote already contains the receipt commit, so the receipt
-			// is stale even though origin/main advanced further.
-			yield* removePendingBackupPushReceiptEffect(pendingPush);
-		}
+		// A transport outage on a second push target must not stop reads from origin.
+		const partial =
+			pendingPush &&
+			!(yield* otherDestinationsHaveCommitEffect(
+				repoPath,
+				headCommit,
+				publishing,
+			));
+		if (partial && !publishing)
+			return { pulled: true, pushOnly: false, replicaCommit: remoteCommit };
 		yield* gitEffect(["-C", repoPath, "merge", "--ff-only", remoteCommit]);
-		return { pulled: true, pushOnly: false };
+		if (pendingPush) yield* removePendingBackupPushReceiptEffect(pendingPush);
+		// A full sync republishes the descendant to a lagging destination even when the export is unchanged.
+		return {
+			pulled: true,
+			pushOnly: false,
+			retryGeneration: partial ? remoteCommit : undefined,
+		};
 	});
 }
 
+function isReplicaDestination(root: string, destination: string) {
+	// realpath cannot normalize aliases for missing components on macOS.
+	if (process.platform === "darwin" || process.platform === "win32") {
+		root = root.normalize("NFC").toLowerCase();
+		destination = destination.normalize("NFC").toLowerCase();
+	}
+	const relative = path.relative(root, destination);
+	return (
+		relative !== ".." &&
+		!relative.startsWith(`..${path.sep}`) &&
+		!path.isAbsolute(relative)
+	);
+}
+
+async function assertBackupWritable(
+	repoPath: string,
+	intent: "export" | "push",
+) {
+	const backup = readBackupConfig();
+	if (backup?.readOnly !== true) return;
+	const configuredPath = backupRepoPath(backup.repoPath);
+	if (
+		intent === "push" ||
+		isReplicaDestination(
+			await canonicalizeBackupRepoPath(configuredPath),
+			repoPath,
+		)
+	) {
+		throw new Error(
+			"Backup replica is read-only. Pull and import are allowed. Publishing is disabled.",
+		);
+	}
+}
+
+// Git can publish to a different URL (or several URLs) than it fetches from.
+function checkBackupPushDestinationsEffect(
+	repoPath: string,
+	skipFetchUrl = false,
+) {
+	return Effect.gen(function* () {
+		const { stdout } = yield* gitEffect([
+			"-C",
+			repoPath,
+			"remote",
+			"get-url",
+			"--push",
+			"--all",
+			BACKUP_PUSH_REMOTE,
+		]);
+		const fetchUrl = (yield* gitEffect([
+			"-C",
+			repoPath,
+			"remote",
+			"get-url",
+			BACKUP_PUSH_REMOTE,
+		])).stdout.trim();
+		const targets: { target: string; commit?: string }[] = [];
+		let offline: BackupGitCommandError | undefined;
+		for (const url of new Set(stdout.trim().split("\n"))) {
+			const target = url === fetchUrl ? BACKUP_PUSH_REMOTE : url;
+			if (skipFetchUrl && url === fetchUrl) continue;
+			const checked = yield* Effect.either(
+				checkBackupPushDestinationEffect(repoPath, url, target),
+			);
+			if (Either.isLeft(checked)) {
+				if (!(checked.left instanceof BackupGitCommandError))
+					return yield* Effect.fail(checked.left);
+				// A later destination may still have an incompatible schema.
+				offline ??= checked.left;
+			} else targets.push({ target, commit: checked.right });
+		}
+		if (offline) return yield* Effect.fail(offline);
+		return targets;
+	});
+}
+
+function checkBackupPushDestinationEffect(
+	repoPath: string,
+	url: string,
+	target: string,
+) {
+	return Effect.gen(function* () {
+		// A second insteadOf rewrite would check a different repository.
+		const probe = yield* gitEffect([
+			"-C",
+			repoPath,
+			"ls-remote",
+			"--get-url",
+			"--",
+			target,
+		]);
+		if (probe.stdout.trim() !== url)
+			return yield* Effect.fail(
+				new Error(
+					"Cannot verify backup schema because Git rewrites the push destination twice",
+				),
+			);
+
+		const tip = yield* observeBackupRemoteBranchEffect(repoPath, target);
+		if (tip.kind === "absent") return;
+		yield* gitEffect([
+			"-C",
+			repoPath,
+			"fetch",
+			"--no-tags",
+			"--no-write-fetch-head",
+			"--",
+			target,
+			tip.commit,
+		]);
+		yield* withBackupCandidateEffect(
+			repoPath,
+			tip.commit,
+			{ publishing: true, manifestOnly: true },
+			() => Effect.void,
+		);
+		return tip.commit;
+	});
+}
+
+function otherDestinationsHaveCommitEffect(
+	repoPath: string,
+	commit: string,
+	publishing: boolean,
+) {
+	return Effect.gen(function* () {
+		const others = yield* checkBackupPushDestinationsEffect(repoPath, true);
+		for (const other of others) {
+			if (
+				!other.commit ||
+				!(yield* gitSucceedsEffect([
+					"-C",
+					repoPath,
+					"merge-base",
+					"--is-ancestor",
+					commit,
+					other.commit,
+				]))
+			)
+				return false;
+		}
+		return true;
+	}).pipe(
+		Effect.catchAll((error) =>
+			!publishing &&
+			(error instanceof BackupGitCommandError ||
+				error instanceof BackupDowngradeError)
+				? Effect.succeed(undefined)
+				: Effect.fail(error),
+		),
+	);
+}
+
+function backupPushPreflightEffect(repoPath: string, skipFetchUrl = false) {
+	// Preserve the local commit and the usual retry receipt on transport failure.
+	return checkBackupPushDestinationsEffect(repoPath, skipFetchUrl).pipe(
+		Effect.as(undefined),
+		Effect.catchAll((error) =>
+			error instanceof BackupGitCommandError
+				? Effect.succeed(error)
+				: Effect.fail(error),
+		),
+	);
+}
+
 function pushBackupHeadEffect(repoPath: string) {
-	return gitEffect(["-C", repoPath, "push", "origin", "HEAD:main"]).pipe(
+	return tryPromise(() => assertBackupWritable(repoPath, "push")).pipe(
+		Effect.flatMap(() =>
+			gitEffect(["-C", repoPath, "push", "origin", "HEAD:main"]),
+		),
 		Effect.asVoid,
 	);
 }
@@ -2565,11 +2924,14 @@ function clearSatisfiedPendingBackupPushReceiptEffect(repoPath: string) {
 function pushGeneratedBackupHeadEffect(
 	repoPath: string,
 	committedGeneration?: string,
+	pushError?: BackupGitCommandError,
 ) {
 	return Effect.gen(function* () {
 		const remoteIdentity = yield* currentBackupRemoteIdentityEffect(repoPath);
 		const remoteBranch = yield* observeBackupRemoteBranchEffect(repoPath);
-		const pushed = yield* pushBackupHeadEffect(repoPath).pipe(
+		const pushed = yield* (
+			pushError ? Effect.fail(pushError) : pushBackupHeadEffect(repoPath)
+		).pipe(
 			Effect.matchEffect({
 				onFailure: (pushError) =>
 					committedGeneration
@@ -2609,17 +2971,24 @@ function retryPendingBackupPushEffect(
 	},
 ) {
 	return Effect.gen(function* () {
+		yield* readPreviousManifestEffect(repoPath, true);
+		const targets = yield* checkBackupPushDestinationsEffect(repoPath);
 		yield* pushBackupHeadEffect(repoPath);
-		const remoteBranch = yield* observeBackupRemoteBranchEffect(repoPath);
-		if (
-			remoteBranch.kind !== "commit" ||
-			remoteBranch.commit !== pendingPush.receipt.commit
-		) {
-			return yield* Effect.fail(
-				new Error(
-					"Pending backup push did not update origin/main to local HEAD",
-				),
+		for (const { target } of targets) {
+			const remoteBranch = yield* observeBackupRemoteBranchEffect(
+				repoPath,
+				target,
 			);
+			if (
+				remoteBranch.kind !== "commit" ||
+				remoteBranch.commit !== pendingPush.receipt.commit
+			) {
+				return yield* Effect.fail(
+					new Error(
+						"Pending backup push did not update origin/main to local HEAD",
+					),
+				);
+			}
 		}
 		yield* removePendingBackupPushReceiptEffect(pendingPush);
 	});
@@ -2661,6 +3030,7 @@ export interface BackupExportOptions {
 
 interface BackupExportUnlockedOptions extends BackupExportOptions {
 	generatedCommitForPushReceipt?: string;
+	pushError?: BackupGitCommandError;
 }
 
 function exportBackupUnlockedEffect({
@@ -2672,6 +3042,7 @@ function exportBackupUnlockedEffect({
 	validate = true,
 	maxShardBytes,
 	generatedCommitForPushReceipt,
+	pushError,
 }: BackupExportUnlockedOptions): Effect.Effect<BackupExportResult, unknown> {
 	return Effect.gen(function* () {
 		const maxBytes = yield* trySync(() =>
@@ -2712,8 +3083,10 @@ function exportBackupUnlockedEffect({
 			yield* gitEffect(["-C", resolvedRepoPath, "init"]);
 		}
 		const database = db ?? (yield* trySync(() => openBackupDatabase()));
-		const previousManifest =
-			yield* readPreviousManifestEffect(resolvedRepoPath);
+		const previousManifest = yield* readPreviousManifestEffect(
+			resolvedRepoPath,
+			true,
+		);
 		const transactionRoot =
 			yield* getBackupTransactionRootEffect(resolvedRepoPath);
 		const stagingPath = yield* tryPromise(() =>
@@ -2821,6 +3194,7 @@ function exportBackupUnlockedEffect({
 					commitResult?.committed
 						? commitResult.commit
 						: generatedCommitForPushReceipt,
+					pushError,
 				);
 			}
 			const git =
@@ -2858,8 +3232,21 @@ function exportBackupUnlockedEffect({
 export function exportBackupEffect(
 	options: BackupExportOptions,
 ): Effect.Effect<BackupExportResult, unknown> {
-	return withBackupRepositoryLockEffect(options.repoPath, (resolvedRepoPath) =>
-		exportBackupUnlockedEffect({ ...options, repoPath: resolvedRepoPath }),
+	return withBackupRepositoryLockEffect(
+		options.repoPath,
+		(resolvedRepoPath) =>
+			Effect.gen(function* () {
+				const pushError =
+					options.push && (yield* isGitRepoEffect(resolvedRepoPath))
+						? yield* backupPushPreflightEffect(resolvedRepoPath)
+						: undefined;
+				return yield* exportBackupUnlockedEffect({
+					...options,
+					pushError,
+					repoPath: resolvedRepoPath,
+				});
+			}),
+		options.push ? "push" : "export",
 	);
 }
 
@@ -2889,9 +3276,18 @@ function readManifestEffect(
 			);
 		}
 		if (
+			Number.isInteger(parsed.schemaVersion) &&
+			parsed.schemaVersion > MAX_SUPPORTED_BACKUP_SCHEMA_VERSION
+		) {
+			return yield* Effect.fail(
+				new FutureBackupSchemaError(
+					`Unsupported backup schema version ${parsed.schemaVersion}. Please upgrade birdclaw before using this backup.`,
+				),
+			);
+		}
+		if (
 			!Number.isInteger(parsed.schemaVersion) ||
-			parsed.schemaVersion < MIN_SUPPORTED_BACKUP_SCHEMA_VERSION ||
-			parsed.schemaVersion > BACKUP_SCHEMA_VERSION
+			parsed.schemaVersion < MIN_SUPPORTED_BACKUP_SCHEMA_VERSION
 		) {
 			return yield* Effect.fail(
 				new Error(
@@ -2940,32 +3336,50 @@ function readBackupImportRowsEffect(
 	manifest: BackupManifest,
 ): Effect.Effect<BackupImportRows, unknown> {
 	return Effect.gen(function* () {
-		yield* trySync(() => {
+		const shards = yield* trySync(() => {
+			const groups = new Map<
+				string,
+				{ bodies: string[]; observations: string[] }
+			>();
 			for (const file of manifest.files) {
-				if (file.path.startsWith("data/")) backupCodecForPath(file.path);
+				if (!file.path.startsWith("data/")) continue;
+				const { codec, layout } = backupShardForPath(
+					file.path,
+					manifest.schemaVersion,
+				);
+				const group = groups.get(codec.name) ?? {
+					bodies: [],
+					observations: [],
+				};
+				(layout?.observation ? group.observations : group.bodies).push(
+					file.path,
+				);
+				groups.set(codec.name, group);
 			}
+			return groups;
 		});
 		const entries = yield* Effect.forEach(
-			BACKUP_TABLE_CODECS,
-			(codec) =>
-				readJsonlFilesEffect(
-					resolvedRepoPath,
-					rowsForManifestPath(manifest, codec.matchesPath),
-				).pipe(Effect.map((rows) => [codec.name, rows] as const)),
+			shards,
+			([table, files]) =>
+				Effect.gen(function* () {
+					const bodies = yield* readJsonlFilesEffect(
+						resolvedRepoPath,
+						files.bodies.sort(),
+					);
+					if (manifest.schemaVersion < 9) return [table, bodies] as const;
+					const observations = yield* readJsonlFilesEffect(
+						resolvedRepoPath,
+						files.observations.sort(),
+					);
+					const rows = yield* trySync(() =>
+						reassembleBackupRows(table, bodies, observations),
+					);
+					return [table, rows] as const;
+				}),
 			{ concurrency: "unbounded" },
 		);
 		return Object.assign(createBackupImportRows(), Object.fromEntries(entries));
 	});
-}
-
-function rowsForManifestPath(
-	manifest: BackupManifest,
-	predicate: (relativePath: string) => boolean,
-) {
-	return manifest.files
-		.map((file) => file.path)
-		.filter((relativePath) => predicate(logicalBackupShardPath(relativePath)))
-		.sort();
 }
 
 function importBackupUnlockedEffect({
@@ -2976,7 +3390,6 @@ function importBackupUnlockedEffect({
 }: BackupImportOptions): Effect.Effect<BackupImportResult, unknown> {
 	return Effect.gen(function* () {
 		const resolvedRepoPath = yield* trySync(() => path.resolve(repoPath));
-		const db = providedDb ?? (yield* trySync(() => openBackupDatabase()));
 		const manifest = yield* readManifestEffect(resolvedRepoPath);
 		const validation = validate
 			? yield* validateBackupEffect(resolvedRepoPath)
@@ -2998,6 +3411,7 @@ function importBackupUnlockedEffect({
 					importRows[codec.name] = transform(importRows[codec.name]);
 			}
 		});
+		const db = providedDb ?? (yield* trySync(() => openBackupDatabase()));
 		const canonicalTweetState = yield* trySync(() =>
 			adaptLegacyTweetState(
 				manifest.schemaVersion,
@@ -3252,11 +3666,16 @@ function syncBackupUnlockedEffect({
 			repoPath: resolvedRepoPath,
 			remote,
 			adoptExistingGeneration,
+			publishing: true,
 			message,
 		});
 		yield* assertBackupCheckoutCleanEffect(resolvedRepoPath);
 		yield* assertCurrentManifestValidEffect(resolvedRepoPath);
-		const history = yield* reconcileBackupGitHistoryEffect(resolvedRepoPath);
+		const history = yield* reconcileBackupGitHistoryEffect(
+			resolvedRepoPath,
+			true,
+		);
+		yield* readPreviousManifestEffect(resolvedRepoPath, true);
 		yield* assertCurrentManifestValidEffect(resolvedRepoPath);
 		if (history.pushOnly) {
 			if (!history.pendingPush) {
@@ -3297,7 +3716,9 @@ function syncBackupUnlockedEffect({
 			commit: true,
 			push: true,
 			message,
-			generatedCommitForPushReceipt: initialization.adoptedCommit,
+			generatedCommitForPushReceipt:
+				history.retryGeneration ?? initialization.adoptedCommit,
+			pushError: initialization.pushError,
 		});
 
 		return {
@@ -3330,8 +3751,11 @@ function syncBackupUnlockedEffect({
 export function syncBackupEffect(
 	options: SyncBackupOptions,
 ): Effect.Effect<BackupSyncResult, unknown> {
-	return withBackupRepositoryLockEffect(options.repoPath, (resolvedRepoPath) =>
-		syncBackupUnlockedEffect({ ...options, repoPath: resolvedRepoPath }),
+	return withBackupRepositoryLockEffect(
+		options.repoPath,
+		(resolvedRepoPath) =>
+			syncBackupUnlockedEffect({ ...options, repoPath: resolvedRepoPath }),
+		"push",
 	);
 }
 
@@ -3346,9 +3770,11 @@ export interface UpdateBackupFromGitOptions {
 	remote?: string;
 	db?: Database;
 	appliedBackupHash?: string;
+	producerCommit?: string;
 }
 
 export interface UpdateBackupFromGitResult {
+	producerCommit?: string;
 	ok: true;
 	repoPath: string;
 	remote?: string;
@@ -3364,6 +3790,7 @@ function updateBackupFromGitUnlockedEffect({
 	remote,
 	db,
 	appliedBackupHash,
+	producerCommit,
 }: UpdateBackupFromGitOptions): Effect.Effect<
 	UpdateBackupFromGitResult,
 	unknown
@@ -3377,8 +3804,21 @@ function updateBackupFromGitUnlockedEffect({
 		yield* ensureBackupGitRepoEffect({ repoPath: resolvedRepoPath, remote });
 		yield* assertBackupCheckoutCleanEffect(resolvedRepoPath);
 		yield* assertCurrentManifestValidEffect(resolvedRepoPath);
-		const history = yield* reconcileBackupGitHistoryEffect(resolvedRepoPath);
+		const history = yield* reconcileBackupGitHistoryEffect(
+			resolvedRepoPath,
+			false,
+			appliedBackupHash,
+		);
 		yield* assertCurrentManifestValidEffect(resolvedRepoPath);
+		if (history.replicaCommit === null) {
+			return {
+				ok: true,
+				repoPath: resolvedRepoPath,
+				...(remote ? { remote: redactSecretUrl(remote) } : {}),
+				pulled: false,
+				imported: false,
+			};
+		}
 		if (history.pushOnly) {
 			if (!history.pendingPush) {
 				return yield* Effect.fail(
@@ -3400,30 +3840,95 @@ function updateBackupFromGitUnlockedEffect({
 				pushOnly: true,
 			};
 		}
-		const manifestExists = yield* trySync(() =>
-			existsSync(path.join(resolvedRepoPath, MANIFEST_PATH)),
-		);
-		const manifest = manifestExists
-			? yield* readManifestEffect(resolvedRepoPath)
-			: undefined;
-		const importResult =
-			manifest && manifest.backupHash !== appliedBackupHash
-				? yield* importBackupUnlockedEffect({
+		const importGeneration = (
+			sourcePath: string,
+		): Effect.Effect<UpdateBackupFromGitResult, unknown> =>
+			Effect.gen(function* () {
+				const manifestExists = yield* trySync(() =>
+					existsSync(path.join(sourcePath, MANIFEST_PATH)),
+				);
+				const manifest = manifestExists
+					? yield* readManifestEffect(sourcePath)
+					: undefined;
+				const readOnly = yield* trySync(
+					() => readBackupConfig()?.readOnly === true,
+				);
+				let incoming: string | undefined;
+				let previous = producerCommit;
+				if (manifest && readOnly) {
+					const head = (yield* gitEffect([
+						"-C",
+						resolvedRepoPath,
+						"rev-parse",
+						"HEAD",
+					])).stdout.trim();
+					incoming = history.replicaCommit ?? head;
+					// Before replica mode the cache recorded only the applied manifest hash.
+					if (
+						!previous &&
+						appliedBackupHash &&
+						history.replicaCommit &&
+						(yield* readPreviousManifestEffect(resolvedRepoPath))
+							?.backupHash === appliedBackupHash
+					)
+						previous = head;
+				}
+				// A lagging mirror must not roll observations back to an older producer commit.
+				if (
+					incoming &&
+					previous &&
+					appliedBackupHash &&
+					incoming !== previous &&
+					/^[0-9a-f]{40,64}$/u.test(previous) &&
+					(yield* gitSucceedsEffect([
+						"-C",
+						resolvedRepoPath,
+						"merge-base",
+						"--is-ancestor",
+						incoming,
+						previous,
+					]))
+				) {
+					return {
+						ok: true,
 						repoPath: resolvedRepoPath,
-						db: db ?? (yield* trySync(() => openBackupDatabase())),
-						mode: "merge",
-					})
-				: undefined;
+						...(remote ? { remote: redactSecretUrl(remote) } : {}),
+						pulled: false,
+						imported: false,
+						backupHash: appliedBackupHash,
+						producerCommit: previous,
+					};
+				}
+				const importResult =
+					manifest && manifest.backupHash !== appliedBackupHash
+						? yield* importBackupUnlockedEffect({
+								repoPath: sourcePath,
+								db,
+								mode: "merge",
+							})
+						: undefined;
 
-		return {
-			ok: true,
-			repoPath: resolvedRepoPath,
-			...(remote ? { remote: redactSecretUrl(remote) } : {}),
-			pulled: history.pulled,
-			imported: Boolean(importResult),
-			...(manifest ? { backupHash: manifest.backupHash } : {}),
-			...(importResult ? { importResult } : {}),
-		};
+				return {
+					ok: true,
+					repoPath: resolvedRepoPath,
+					...(remote ? { remote: redactSecretUrl(remote) } : {}),
+					pulled: history.pulled,
+					imported: Boolean(importResult),
+					...(manifest ? { backupHash: manifest.backupHash } : {}),
+					...(incoming ? { producerCommit: incoming } : {}),
+					...(importResult
+						? { importResult: { ...importResult, repoPath: resolvedRepoPath } }
+						: {}),
+				};
+			});
+		return history.replicaCommit
+			? yield* withBackupCandidateEffect(
+					resolvedRepoPath,
+					history.replicaCommit,
+					{ publishing: false },
+					importGeneration,
+				)
+			: yield* importGeneration(resolvedRepoPath);
 	});
 }
 
@@ -3483,8 +3988,15 @@ function writeAutoSyncState(
 	).run(AUTO_SYNC_CACHE_KEY, JSON.stringify(value), value.checkedAt);
 }
 
+function backupRepoPath(configuredPath?: string) {
+	return (
+		configuredPath?.trim() ||
+		path.join(process.env.HOME || ".", "Projects", "backup-birdclaw")
+	);
+}
+
 function resolveAutoSyncConfig() {
-	const backup = getBirdclawConfig().backup;
+	const backup = readBackupConfig();
 	if (!backup || backup.autoSync === false) {
 		return null;
 	}
@@ -3501,11 +4013,10 @@ function resolveAutoSyncConfig() {
 			: DEFAULT_STALE_AFTER_SECONDS;
 
 	return {
-		repoPath:
-			repoPath ||
-			path.join(process.env.HOME || ".", "Projects", "backup-birdclaw"),
+		repoPath: backupRepoPath(repoPath),
 		remote,
 		staleAfterSeconds,
+		readOnly: backup.readOnly === true,
 	};
 }
 
@@ -3520,7 +4031,7 @@ function autoSyncConfigError(error: unknown): BackupAutoUpdateResult {
 
 function runAutoBackupEffect(
 	db?: Database,
-	mode: "update" | "sync" = "update",
+	requestedMode: "update" | "sync" = "update",
 ): Effect.Effect<BackupAutoUpdateResult, never> {
 	return Effect.gen(function* () {
 		if (process.env.BIRDCLAW_BACKUP_AUTO_SYNC === "0") {
@@ -3543,6 +4054,8 @@ function runAutoBackupEffect(
 				reason: "backup auto-sync is not configured",
 			};
 		}
+
+		const mode = config.readOnly ? "update" : requestedMode;
 
 		const state = yield* trySync(() =>
 			db ? readAutoSyncState(db) : readAutoSyncStateWithoutCreatingDatabase(),
@@ -3571,6 +4084,7 @@ function runAutoBackupEffect(
 				? updateBackupFromGitEffect({
 						...options,
 						appliedBackupHash: state?.backupHash,
+						producerCommit: state?.producerCommit,
 					})
 				: syncBackupEffect(options).pipe(
 						Effect.map((value) => ({
@@ -3590,6 +4104,14 @@ function runAutoBackupEffect(
 					writeAutoSyncState(database, {
 						checkedAt: now,
 						ok: true,
+						...(config.readOnly
+							? {
+									producerCommit:
+										"producerCommit" in value
+											? value.producerCommit
+											: state?.producerCommit,
+								}
+							: {}),
 						...(mode === "sync" || value.backupHash
 							? { backupHash: value.backupHash }
 							: state?.backupHash
@@ -3626,12 +4148,13 @@ function runAutoBackupEffect(
 
 		const message =
 			result.left instanceof Error ? result.left.message : String(result.left);
-		if (db) {
+		if (db && !(result.left instanceof FutureBackupSchemaError)) {
 			yield* trySync(() =>
 				writeAutoSyncState(db, {
 					checkedAt: now,
 					ok: false,
 					error: message,
+					producerCommit: state?.producerCommit,
 					...(state?.backupHash ? { backupHash: state.backupHash } : {}),
 				}),
 			).pipe(Effect.orDie);
@@ -3755,6 +4278,8 @@ export function validateBackupEffect(
 			};
 		}
 		const { manifest } = manifestResult;
+		const joins =
+			manifest.schemaVersion === 9 ? createBackupLayoutValidator() : undefined;
 
 		const results = yield* Effect.forEach(
 			manifest.files,
@@ -3774,8 +4299,16 @@ export function validateBackupEffect(
 						.split("\n")
 						.filter((line) => line.length > 0);
 					const fileErrors: string[] = [];
+					const layout = joins
+						? yield* trySync(() =>
+								parseBackupLayoutPath(logicalBackupShardPath(expected.path)),
+							)
+						: undefined;
 					for (const [index, line] of rows.entries()) {
-						yield* trySync(() => JSON.parse(line)).pipe(
+						yield* trySync(() => {
+							const row = JSON.parse(line) as JsonRecord;
+							if (layout) joins?.add(layout, row);
+						}).pipe(
 							Effect.match({
 								onFailure: (error) => {
 									fileErrors.push(
@@ -3814,6 +4347,16 @@ export function validateBackupEffect(
 			}
 		}
 
+		if (joins) {
+			yield* trySync(joins.finish).pipe(
+				Effect.catchAll((error) =>
+					Effect.sync(() => {
+						errors.push(error.message);
+					}),
+				),
+			);
+		}
+
 		for (const expected of manifest.files) {
 			const file = files.find((entry) => entry.path === expected.path);
 			if (!file) {
@@ -3832,7 +4375,9 @@ export function validateBackupEffect(
 			}
 		}
 
-		const counts = yield* trySync(() => countBackupFiles(files)).pipe(
+		const counts = yield* trySync(() =>
+			countBackupFiles(files, BACKUP_TABLE_CODECS, manifest.schemaVersion),
+		).pipe(
 			Effect.match({
 				onFailure: (error) => {
 					errors.push(error instanceof Error ? error.message : String(error));

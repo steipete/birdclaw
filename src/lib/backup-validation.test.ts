@@ -8,6 +8,8 @@ import {
 	exportBackup,
 	getBackupDatabaseFingerprint,
 	importBackup,
+	syncBackup,
+	maybeAutoSyncBackup,
 	validateBackup,
 } from "./backup";
 
@@ -19,7 +21,7 @@ afterEach(() => __test__.setBeforeDatabaseOpen(undefined));
 
 describe("backup input validation", () => {
 	it.each(
-		[undefined, "8", 1.5, {}, [8], true, null, 0, 9].map((version) => ({
+		[undefined, "8", 1.5, {}, [8], true, null, 0, 10].map((version) => ({
 			version,
 		})),
 	)(
@@ -44,7 +46,45 @@ describe("backup input validation", () => {
 			expect(getBackupDatabaseFingerprint(db)).toEqual(before);
 		},
 	);
-	it.each([1, 8])(
+	it("refuses newer backups before recovery, database access or Git initialization", async () => {
+		const h = testHome();
+		const repoPath = h.makeTempDir();
+		const manifestPath = path.join(repoPath, "manifest.json");
+		const content = JSON.stringify({ app: "birdclaw", schemaVersion: 10 });
+		writeFileSync(
+			h.paths.configPath,
+			JSON.stringify({ backup: { repoPath, autoSync: true } }),
+		);
+		writeFileSync(manifestPath, content);
+		const opened = vi.fn();
+		__test__.setBeforeDatabaseOpen(opened);
+		const error = /Unsupported backup schema version 10.*upgrade birdclaw/;
+		expect((await validateBackup(repoPath)).errors[0]).toMatch(error);
+		await expect(
+			importBackup({ repoPath, mode: "replace", validate: false }),
+		).rejects.toThrow(error);
+		await expect(exportBackup({ repoPath, commit: true })).rejects.toThrow(
+			error,
+		);
+		await expect(syncBackup({ repoPath })).rejects.toThrow(error);
+		expect(opened).not.toHaveBeenCalled();
+		expect(existsSync(h.paths.dbPath)).toBe(false);
+		expect(existsSync(path.join(repoPath, ".git"))).toBe(false);
+		expect(readFileSync(manifestPath, "utf8")).toBe(content);
+
+		process.env.BIRDCLAW_BACKUP_AUTO_SYNC = "1";
+		const db = h.db;
+		await expect(maybeAutoSyncBackup(db)).resolves.toMatchObject({
+			ok: false,
+			error: expect.stringMatching(error),
+		});
+		expect(
+			db
+				.prepare("select * from sync_cache where cache_key='backup:auto-sync'")
+				.all(),
+		).toEqual([]);
+	});
+	it.each([1, 8, 9])(
 		"accepts supported integer schema version %i for an empty archive",
 		async (version) => {
 			const { db, makeTempDir } = testHome();

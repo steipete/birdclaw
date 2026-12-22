@@ -214,6 +214,7 @@ function writeBackupConfig(
 		repoPath?: string;
 		remote?: string;
 		autoSync?: boolean;
+		readOnly?: boolean;
 		staleAfterSeconds?: number;
 	},
 ) {
@@ -3340,6 +3341,32 @@ describe("text backup", () => {
 		}
 	}, 30000);
 
+	it.each(["stagePath", "rollbackPath"] as const)(
+		"leaves a future %s intact during interrupted publication",
+		async (field) => {
+			seedMinimalBackupFixture();
+			const repoPath = realpathSync(makeTempDir("birdclaw-future-journal-"));
+			await exportBackup({ repoPath, commit: true });
+			const { journal, journalPath } =
+				await makeRecoveryJournalFixture(repoPath);
+			writeFileSync(
+				journalPath,
+				JSON.stringify({ ...journal, state: "publishing" }),
+			);
+			const manifest = path.join(journal[field], "manifest.json");
+			const bytes = JSON.stringify({ app: "birdclaw", schemaVersion: 10 });
+			writeFileSync(manifest, bytes, { mode: 0o600 });
+			rmSync(path.join(repoPath, "manifest.json"));
+			await expect(importBackup({ repoPath })).rejects.toThrow(
+				"upgrade birdclaw",
+			);
+			expect(readFileSync(manifest, "utf8")).toBe(bytes);
+			expect(existsSync(journalPath)).toBe(true);
+			expect(existsSync(path.join(repoPath, "manifest.json"))).toBe(false);
+		},
+		30000,
+	);
+
 	it("rejects journal stage and rollback escapes without touching victims", async () => {
 		switchHome("birdclaw-journal-escape-home-");
 		seedBackupFixture();
@@ -3773,6 +3800,133 @@ describe("text backup", () => {
 		).toBe(syncedHead);
 	}, 30000);
 
+	it.each(["export", "sync"])(
+		"commits the local %s when push preflight cannot reach origin",
+		async (action) => {
+			seedMinimalBackupFixture();
+			const repoPath = makeTempDir("birdclaw-offline-export-");
+			const missing = path.join(
+				makeTempDir("birdclaw-offline-remote-"),
+				"missing.git",
+			);
+			execFileSync("git", ["-C", repoPath, "init"]);
+			execFileSync("git", ["-C", repoPath, "remote", "add", "origin", missing]);
+			await expect(
+				action === "sync"
+					? syncBackup({ repoPath })
+					: exportBackup({ repoPath, commit: true, push: true }),
+			).rejects.toThrow("Command failed");
+			expect((await validateBackup(repoPath)).ok).toBe(true);
+			expect(
+				execFileSync("git", ["-C", repoPath, "show", "HEAD:manifest.json"]),
+			).toEqual(readFileSync(path.join(repoPath, "manifest.json")));
+		},
+		30000,
+	);
+
+	it.each(["export", "sync"])(
+		"preserves a retry receipt for %s when only the push URL is offline",
+		async (action) => {
+			seedMinimalBackupFixture();
+			const repoPath = makeTempDir("birdclaw-push-offline-");
+			const remote = makeTempDir("birdclaw-push-baseline-");
+			execFileSync("git", ["init", "--bare", remote]);
+			execFileSync("git", ["-C", repoPath, "init", "-b", "main"]);
+			execFileSync("git", ["-C", repoPath, "remote", "add", "origin", remote]);
+			execFileSync("git", [
+				"-C",
+				repoPath,
+				"remote",
+				"set-url",
+				"--push",
+				"origin",
+				path.join(remote, "missing.git"),
+			]);
+			await expect(
+				action === "sync"
+					? syncBackup({ repoPath })
+					: exportBackup({ repoPath, commit: true, push: true }),
+			).rejects.toThrow("Command failed");
+			const paths = await __test__.pendingPushReceiptPaths(repoPath);
+			expect(paths.some((file) => existsSync(file))).toBe(true);
+			const target = makeTempDir("birdclaw-recovered-push-");
+			execFileSync("git", ["init", "--bare", target]);
+			execFileSync("git", [
+				"-C",
+				repoPath,
+				"remote",
+				"set-url",
+				"--push",
+				"origin",
+				target,
+			]);
+			await expect(
+				Effect.runPromise(updateBackupFromGitEffect({ repoPath })),
+			).resolves.toMatchObject({ pushOnly: true });
+			expect(paths.some((file) => existsSync(file))).toBe(false);
+		},
+		30000,
+	);
+
+	it("retains a partial push receipt until the second destination is updated", async () => {
+		seedMinimalBackupFixture();
+		const repoPath = makeTempDir("birdclaw-partial-repo-");
+		const first = makeTempDir("birdclaw-partial-first-");
+		const second = makeTempDir("birdclaw-partial-second-");
+		const git = (...args: string[]) =>
+			execFileSync("git", ["-C", repoPath, ...args], {
+				encoding: "utf8",
+			}).trim();
+		git("init", "-b", "main");
+		git("remote", "add", "origin", first);
+		for (const remote of [first, second]) {
+			git("init", "--bare", remote);
+			git("remote", "set-url", "--push", "--add", "origin", remote);
+		}
+		const reject = path.join(second, "hooks", "pre-receive");
+		writeFileSync(reject, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+		await expect(syncBackup({ repoPath })).rejects.toThrow("Command failed");
+		const head = git("rev-parse", "HEAD");
+		expect(git("--git-dir", first, "rev-parse", "main")).toBe(head);
+		const paths = await __test__.pendingPushReceiptPaths(repoPath);
+		expect(paths.some((file) => existsSync(file))).toBe(true);
+		rmSync(reject);
+		await expect(
+			Effect.runPromise(updateBackupFromGitEffect({ repoPath })),
+		).resolves.toMatchObject({ pushOnly: true });
+		expect(git("--git-dir", second, "rev-parse", "main")).toBe(head);
+		expect(paths.some((file) => existsSync(file))).toBe(false);
+	}, 30000);
+
+	it("pushes the first local export over a README-only or other starter commit", async () => {
+		seedMinimalBackupFixture();
+		const repoPath = makeTempDir("birdclaw-first-export-");
+		const remote = makeTempDir("birdclaw-first-remote-");
+		execFileSync("git", ["init", "--bare", remote]);
+		const git = (...args: string[]) =>
+			execFileSync("git", ["-C", repoPath, ...args], {
+				encoding: "utf8",
+			}).trim();
+		git("init", "-b", "main");
+		writeFileSync(path.join(repoPath, "README.md"), "Fixture");
+		writeFileSync(path.join(repoPath, "LICENSE"), "Fixture license");
+		git("add", "README.md", "LICENSE");
+		git(
+			"-c",
+			"user.name=Backup",
+			"-c",
+			"user.email=test@example.invalid",
+			"commit",
+			"-m",
+			"test: start with README",
+		);
+		git("remote", "add", "origin", remote);
+		git("push", "origin", "HEAD:main");
+		await exportBackup({ repoPath, commit: true });
+		await syncBackup({ repoPath, remote });
+		expect(git("rev-parse", "origin/main")).toBe(git("rev-parse", "HEAD"));
+	}, 30000);
+
 	it("retries a receipt-owned first push when origin main remains absent", async () => {
 		const remotePath = path.join(
 			makeTempDir("birdclaw-empty-push-retry-remote-"),
@@ -3834,6 +3988,26 @@ describe("text backup", () => {
 		__test__.setBeforeDatabaseOpen(() => {
 			databaseOpens += 1;
 		});
+
+		writeBackupConfig(testHome().root, {
+			repoPath,
+			remote: remotePath,
+			readOnly: true,
+		});
+		await expect(
+			Effect.runPromise(
+				updateBackupFromGitEffect({ repoPath, remote: remotePath }),
+			),
+		).resolves.toMatchObject({ ok: true, pulled: false, imported: false });
+		expect(existsSync(receiptPath!)).toBe(true);
+		expect(
+			execFileSync(
+				"git",
+				["--git-dir", remotePath, "for-each-ref", "refs/heads/main"],
+				{ encoding: "utf8" },
+			),
+		).toBe("");
+		writeBackupConfig(testHome().root, { repoPath, remote: remotePath });
 
 		const retried = await syncBackup({ repoPath, remote: remotePath });
 		expect(retried.pushOnly).toBe(true);
@@ -3943,6 +4117,32 @@ describe("text backup", () => {
 		).toBe(aheadHead);
 
 		rmSync(hookPath);
+
+		// Simulate changing the config on disk without restarting the process.
+		writeFileSync(
+			testHome().paths.configPath,
+			JSON.stringify({
+				backup: { repoPath, remote: remotePath, readOnly: true },
+			}),
+		);
+		await expect(
+			Effect.runPromise(
+				updateBackupFromGitEffect({
+					repoPath,
+					remote: remotePath,
+					db: getNativeDb(),
+				}),
+			),
+		).resolves.toMatchObject({ ok: true, imported: true });
+		expect(
+			execFileSync(
+				"git",
+				["--git-dir", remotePath, "rev-parse", "refs/heads/main"],
+				{ encoding: "utf8" },
+			).trim(),
+		).toBe(observedRemoteHead);
+		expect(readFileSync(receiptPath!)).toEqual(receiptBytes);
+		writeBackupConfig(testHome().root, { repoPath, remote: remotePath });
 
 		const retried = await syncBackup({ repoPath, remote: remotePath });
 		expect(retried.imported).toBe(false);
@@ -4273,7 +4473,63 @@ describe("text backup", () => {
 		await expect(syncBackup({ repoPath, remote: remotePath })).rejects.toThrow(
 			"histories have diverged",
 		);
+		writeFileSync(
+			path.join(otherPath, "manifest.json"),
+			JSON.stringify({ app: "birdclaw", schemaVersion: 10 }),
+		);
+		execFileSync("git", [
+			"-C",
+			otherPath,
+			"commit",
+			"-am",
+			"test: future schema on diverged branch",
+		]);
+		execFileSync("git", ["-C", otherPath, "push", "origin", "HEAD:main"]);
+		await expect(syncBackup({ repoPath, remote: remotePath })).rejects.toThrow(
+			"upgrade birdclaw",
+		);
 		expect(divergedDatabaseOpens).toBe(0);
+	}, 30000);
+
+	it("keeps schema 9 readable without installing it during a publishing sync", async () => {
+		const remote = makeTempDir("birdclaw-v9-producer-");
+		const checkout = makeTempDir("birdclaw-v8-checkout-");
+		const fresh = makeTempDir("birdclaw-fresh-v9-");
+		await exportBackup({ repoPath: remote, db: testHome().db, commit: true });
+		const git = (...args: string[]) =>
+			execFileSync("git", ["-C", remote, ...args], { encoding: "utf8" }).trim();
+		git("branch", "-M", "main");
+		await Effect.runPromise(
+			updateBackupFromGitEffect({ repoPath: checkout, remote }),
+		);
+		const before = snapshotTree(checkout);
+		const file = path.join(remote, "manifest.json");
+		const manifest = JSON.parse(readFileSync(file, "utf8"));
+		writeFileSync(file, JSON.stringify({ ...manifest, schemaVersion: 9 }));
+		git(
+			"-c",
+			"user.name=Backup",
+			"-c",
+			"user.email=test@example.invalid",
+			"commit",
+			"-am",
+			"test: switch empty backup to schema 9",
+		);
+		for (const repoPath of [checkout, fresh]) {
+			await expect(syncBackup({ repoPath, remote })).rejects.toThrow(
+				"Cannot overwrite schema 9",
+			);
+		}
+		expect(snapshotTree(checkout)).toEqual(before);
+		expect(existsSync(path.join(fresh, "manifest.json"))).toBe(false);
+		await expect(
+			Effect.runPromise(
+				updateBackupFromGitEffect({ repoPath: checkout, remote }),
+			),
+		).resolves.toMatchObject({
+			imported: true,
+			importResult: { manifest: { schemaVersion: 9 } },
+		});
 	}, 30000);
 
 	it("validates a fetched fast-forward before changing the live checkout", async () => {
@@ -4332,6 +4588,125 @@ describe("text backup", () => {
 			}).trim(),
 		).toBe(originalHead);
 		expect(snapshotTree(repoPath)).toEqual(originalTree);
+
+		// A future schema can change the shape of the entire data tree.
+		execFileSync("git", ["-C", otherPath, "rm", "-qr", "data"]);
+		writeFileSync(path.join(otherPath, "data"), "future format");
+		execFileSync("git", ["-C", otherPath, "add", "data"]);
+		writeFileSync(
+			path.join(otherPath, "manifest.json"),
+			JSON.stringify({ app: "birdclaw", schemaVersion: 10 }),
+		);
+		execFileSync("git", [
+			"-C",
+			otherPath,
+			"commit",
+			"-am",
+			"test: future backup",
+		]);
+		execFileSync("git", ["-C", otherPath, "push", "origin", "HEAD:main"]);
+		const opened = vi.fn();
+		__test__.setBeforeDatabaseOpen(opened);
+		await expect(syncBackup({ repoPath, remote: remotePath })).rejects.toThrow(
+			"upgrade birdclaw",
+		);
+		await expect(
+			exportBackup({ repoPath, commit: true, push: true }),
+		).rejects.toThrow("upgrade birdclaw");
+		const mirror = makeTempDir("birdclaw-fetch-mirror-");
+		execFileSync("git", ["init", "--bare", mirror]);
+		execFileSync("git", [
+			"-C",
+			repoPath,
+			"remote",
+			"set-url",
+			"origin",
+			mirror,
+		]);
+		execFileSync("git", [
+			"-C",
+			repoPath,
+			"remote",
+			"set-url",
+			"--push",
+			"origin",
+			remotePath,
+		]);
+		await expect(
+			exportBackup({ repoPath, commit: true, push: true }),
+		).rejects.toThrow("upgrade birdclaw");
+		await expect(syncBackup({ repoPath })).rejects.toThrow("upgrade birdclaw");
+		execFileSync("git", [
+			"-C",
+			repoPath,
+			"remote",
+			"set-url",
+			"--push",
+			"origin",
+			path.join(mirror, "missing.git"),
+		]);
+		execFileSync("git", [
+			"-C",
+			repoPath,
+			"remote",
+			"set-url",
+			"--push",
+			"--add",
+			"origin",
+			remotePath,
+		]);
+		await expect(
+			exportBackup({ repoPath, commit: true, push: true }),
+		).rejects.toThrow("upgrade birdclaw");
+		execFileSync("git", [
+			"-C",
+			repoPath,
+			"config",
+			"--unset-all",
+			"remote.origin.pushurl",
+		]);
+		const empty = makeTempDir("birdclaw-before-initial-checkout-");
+		execFileSync("git", ["-C", empty, "init"]);
+		execFileSync("git", ["-C", empty, "remote", "add", "origin", repoPath]);
+		execFileSync("git", [
+			"-C",
+			empty,
+			"remote",
+			"set-url",
+			"--push",
+			"origin",
+			remotePath,
+		]);
+		await expect(
+			syncBackup({ repoPath: empty, remote: repoPath }),
+		).rejects.toThrow("upgrade birdclaw");
+		expect(readdirSync(empty)).toEqual([".git"]);
+		execFileSync("git", [
+			"-C",
+			empty,
+			"config",
+			"--unset-all",
+			"remote.origin.pushurl",
+		]);
+		execFileSync("git", [
+			"-C",
+			empty,
+			"remote",
+			"set-url",
+			"origin",
+			remotePath,
+		]);
+		await expect(syncBackup({ repoPath: empty })).rejects.toThrow(
+			"upgrade birdclaw",
+		);
+		expect(readdirSync(empty)).toEqual([".git"]);
+		expect(opened).not.toHaveBeenCalled();
+		expect(snapshotTree(repoPath)).toEqual(originalTree);
+		expect(
+			execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
+				encoding: "utf8",
+			}).trim(),
+		).toBe(originalHead);
 
 		execFileSync("git", [
 			"--git-dir",
@@ -5013,6 +5388,216 @@ describe("text backup", () => {
 			}
 		}
 	});
+
+	it.skipIf(process.platform !== "darwin" && process.platform !== "win32")(
+		"protects case aliases before the first replica checkout",
+		async () => {
+			const root = makeTempDir("birdclaw-replica-case-");
+			writeBackupConfig(testHome().root, {
+				repoPath: path.join(root, "Backup"),
+				readOnly: true,
+			});
+			await expect(
+				exportBackup({ repoPath: path.join(root, "backup") }),
+			).rejects.toThrow("read-only");
+			expect(readdirSync(root)).toEqual([]);
+		},
+	);
+
+	it.each(["clean", "pending", "local"])(
+		"keeps replica research local while importing later producer changes (%s)",
+		async (history) => {
+			const pending = history === "pending";
+			process.env.BIRDCLAW_BACKUP_AUTO_SYNC = "1";
+			const remotePath = path.join(
+				makeTempDir("birdclaw-readonly-remote-"),
+				"remote.git",
+			);
+			execFileSync("git", ["init", "--bare", remotePath]);
+			seedBackupFixture();
+			const sourceDbPath = getBirdclawPaths().dbPath;
+			const sourceRepo = makeTempDir("birdclaw-readonly-producer-");
+			await syncBackup({ repoPath: sourceRepo, remote: remotePath });
+			const remoteHead = () =>
+				execFileSync("git", ["--git-dir", remotePath, "rev-parse", "main"], {
+					encoding: "utf8",
+				}).trim();
+			const initialHead = remoteHead();
+			const lagging = path.join(makeTempDir("birdclaw-lagging-"), "old.git");
+			execFileSync("git", ["clone", "--bare", remotePath, lagging]);
+
+			switchHome("birdclaw-readonly-replica-");
+			const repoPath = makeTempDir("birdclaw-readonly-clone-");
+			const replicaConfig = {
+				repoPath,
+				remote: remotePath,
+				autoSync: true,
+				readOnly: true,
+				staleAfterSeconds: 0,
+			};
+			writeBackupConfig(testHome().root, replicaConfig);
+			await expect(maybeAutoUpdateBackup()).resolves.toMatchObject({
+				ok: true,
+				imported: true,
+			});
+			const db = getNativeDb();
+			const profile = insertTestProfile(db, {
+				id: "research-profile",
+				handle: "research",
+			});
+			insertTestTweet(db, {
+				id: "research-tweet",
+				authorProfileId: profile.id,
+			});
+			const before = snapshotTree(repoPath);
+			await expect(maybeAutoSyncBackup()).resolves.toMatchObject({
+				ok: true,
+				skipped: true,
+			});
+			expect(remoteHead()).toBe(initialHead);
+			expect(snapshotTree(repoPath)).toEqual(before);
+			await expect(
+				syncBackup({ repoPath, remote: remotePath }),
+			).rejects.toThrow("read-only");
+			await expect(exportBackup({ repoPath })).rejects.toThrow("read-only");
+
+			const alias = path.join(testHome().root, "alias");
+			symlinkSync(repoPath, alias, "dir");
+			await expect(exportBackup({ repoPath: alias })).rejects.toThrow(
+				"read-only",
+			);
+			const nested = path.join(alias, "local-research", "copy");
+			await expect(exportBackup({ repoPath: nested })).rejects.toThrow(
+				"read-only",
+			);
+			expect(existsSync(path.dirname(nested))).toBe(false);
+			const separate = makeTempDir("birdclaw-replica-copy-");
+			await expect(exportBackup({ repoPath: separate })).resolves.toMatchObject(
+				{
+					ok: true,
+				},
+			);
+			await expect(
+				exportBackup({ repoPath: separate, push: true }),
+			).rejects.toThrow("read-only");
+			await expect(
+				syncBackup({ repoPath: separate, remote: remotePath }),
+			).rejects.toThrow("read-only");
+			expect(remoteHead()).toBe(initialHead);
+
+			async function leavePendingPush() {
+				writeBackupConfig(testHome().root, {
+					...replicaConfig,
+					readOnly: false,
+				});
+				const reject = path.join(remotePath, "hooks", "pre-receive");
+				writeFileSync(reject, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+				await expect(
+					syncBackup({ repoPath, remote: remotePath }),
+				).rejects.toThrow("Command failed");
+				rmSync(reject);
+				writeBackupConfig(testHome().root, replicaConfig);
+			}
+			if (pending) await leavePendingPush();
+			if (history === "local") {
+				writeBackupConfig(testHome().root, {
+					...replicaConfig,
+					readOnly: false,
+				});
+				await exportBackup({ repoPath, commit: true });
+				writeBackupConfig(testHome().root, replicaConfig);
+			}
+			const receipt = (await __test__.pendingPushReceiptPaths(repoPath)).find(
+				(file) => existsSync(file),
+			);
+			const receiptBytes = receipt && readFileSync(receipt);
+			const localHead = () =>
+				execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], {
+					encoding: "utf8",
+				}).trim();
+			const beforePull = localHead();
+			expect(Boolean(receipt)).toBe(pending);
+			await expect(maybeAutoSyncBackup()).resolves.toMatchObject({
+				ok: true,
+				skipped: true,
+			});
+			expect(remoteHead()).toBe(initialHead);
+
+			// Run the producer with its own writable configuration.
+			writeBackupConfig(testHome().root, { repoPath: sourceRepo });
+			const sourceDb = new NativeSqliteDatabase(sourceDbPath);
+			try {
+				const author = insertTestProfile(sourceDb, {
+					id: "producer-profile",
+					handle: "producer",
+				});
+				insertTestTweet(sourceDb, {
+					id: "producer-tweet",
+					authorProfileId: author.id,
+				});
+				await syncBackup({
+					repoPath: sourceRepo,
+					remote: remotePath,
+					db: sourceDb,
+				});
+				expect(
+					sourceDb
+						.prepare(
+							"select count(*) as count from tweets where id = 'research-tweet'",
+						)
+						.get(),
+				).toEqual({ count: 0 });
+			} finally {
+				sourceDb.close();
+				writeBackupConfig(testHome().root, replicaConfig);
+			}
+			if (pending) {
+				const mirror = path.join(
+					makeTempDir("birdclaw-replica-mirror-"),
+					"mirror.git",
+				);
+				execFileSync("git", ["clone", "--bare", remotePath, mirror]);
+				writeBackupConfig(testHome().root, {
+					...replicaConfig,
+					remote: mirror,
+				});
+			}
+			const producerHead = remoteHead();
+			expect(producerHead).not.toBe(initialHead);
+			await expect(maybeAutoSyncBackup()).resolves.toMatchObject({
+				ok: true,
+				pulled: true,
+				imported: true,
+			});
+			expect(
+				db
+					.prepare(
+						"select count(*) as count from tweets where id in ('research-tweet', 'producer-tweet')",
+					)
+					.get(),
+			).toEqual({ count: 2 });
+			writeBackupConfig(testHome().root, { ...replicaConfig, remote: lagging });
+			await expect(maybeAutoSyncBackup()).resolves.toMatchObject({
+				ok: true,
+				skipped: true,
+				imported: false,
+			});
+			await expect(maybeAutoSyncBackup()).resolves.toMatchObject({
+				ok: true,
+				skipped: true,
+				imported: false,
+			});
+			expect(remoteHead()).toBe(producerHead);
+			expect(localHead()).toBe(history === "clean" ? producerHead : beforePull);
+			expect(receipt && readFileSync(receipt)).toEqual(receiptBytes);
+			expect(
+				execFileSync("git", ["-C", repoPath, "status", "--porcelain"], {
+					encoding: "utf8",
+				}),
+			).toBe("");
+		},
+		30000,
+	);
 
 	it("auto-syncs local changes back to the configured backup repo", async () => {
 		const previousAutoSyncEnv = process.env.BIRDCLAW_BACKUP_AUTO_SYNC;

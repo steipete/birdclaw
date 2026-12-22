@@ -2,6 +2,8 @@
 
 ## 0.18.2 - Unreleased
 
+- Import schema 9 backups while continuing to export schema 8, and set `backup.readOnly` for pull-only replicas that keep local research private. Thanks @joshp123 (#268).
+
 ## 0.18.1 - 2026-12-21
 
 **Highlights:** Keep Link Insights results scoped to the selected account, catch invalid sync modes before jobs run, and update dependency security pins.

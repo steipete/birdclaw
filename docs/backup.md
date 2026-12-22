@@ -9,6 +9,10 @@ birdclaw can write the canonical SQLite store as deterministic JSONL shards that
 
 ## Layout
 
+Exports still use schema 8 so machines running older releases can keep sharing the same repository. This release can also validate and import schema 9. It joins the daily content and observation shards by row identity before applying the existing merge rules. Upgrade all machines before a future release starts writing schema 9. To avoid downgrading a schema 9 checkout, export to a separate directory or use a pull-only replica.
+
+A newer, unsupported manifest stops backup operations with an instruction to upgrade birdclaw. Even `--no-validate` and `--restore` require a supported schema.
+
 ```text
 .gitattributes
 manifest.json
@@ -73,6 +77,8 @@ Flags:
 
 The `data/` directory is fully rewritten on every export. Anything outside `data/` (your README, license, hooks) is left alone.
 Logical shards at or below 48 MiB keep their existing filename. Larger shards become files such as `data/profile_snapshots.part-0001.jsonl`; import and validation accept both layouts.
+
+Before pushing, Birdclaw checks the destination manifest to avoid overwriting a newer format. Each configured Git push URL must also allow reading its backup branch. If a destination is offline, an explicit export still saves the local commit and reports the failure.
 
 ## `backup sync`
 
@@ -163,6 +169,12 @@ When `autoSync` is enabled:
 - after a changed backup import, Birdclaw reopens its read pool and requests a passive WAL checkpoint
 - data-changing commands (compose, sync, blocks, mutes, etc.) run a full backup sync afterward
 - a changed import still uses synchronous SQLite work in the server process, so concurrent requests may briefly pause while that import commits; use a separate scheduled updater when strict isolation is required
+
+### Pull-only replicas
+
+Set `"readOnly": true` inside `backup` on a replica. Automatic checks, including those after local writes, pull and merge when stale. Local research stays in the replica’s SQLite database. The default remains bidirectional.
+
+A replica rejects explicit sync, export to the configured checkout, and all pushes, including retries after a failed push. If a push failed before the replica switched to read-only mode, Birdclaw imports new producer data from a temporary checkout and keeps the pending commit and receipt intact. You can still export a local copy to a directory outside the configured checkout. Use read-only Git credentials as well if other tools must be prevented from pushing.
 
 Set `BIRDCLAW_BACKUP_AUTO_SYNC=0` to disable auto-sync for one process — useful for local debugging.
 
