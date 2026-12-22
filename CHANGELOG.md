@@ -1,6 +1,12 @@
 # CHANGELOG
 
-## 0.19.1 - Unreleased
+## 0.19.2 - Unreleased
+
+## 0.19.1 - 2026-12-21
+
+**Highlights:** Sync multi-gigabyte backups on Node without raising the heap limit.
+
+**Upgrade every machine sharing a backup to 0.19.0 or newer before any machine starts writing schema 9.** Version 0.19.1 still writes schema 8. Versions before 0.19.0 cannot read schema 9.
 
 - Fix Node heap exhaustion during large backup exports, imports and syncs while preserving schema 8 backup bytes.
 
