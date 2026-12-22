@@ -1,10 +1,20 @@
 # CHANGELOG
 
-## 0.19.2 - Unreleased
+## 0.19.3 - Unreleased
 
-- Preserve a member’s previous affiliation label when two organization aliases merge (#284).
+## 0.19.2 - 2026-12-22
+
+**Highlights:** Repeat `backup sync` took 39 s, down from 114 s, on a synthetic 3.1 GB archive using Node 26 and a local Git remote (#285).
+
+**Upgrade every machine sharing a backup to 0.19.0 or newer before any machine starts writing schema 9.** Version 0.19.2 still writes schema 8. Versions before 0.19.0 cannot read schema 9.
+
 - Speed up daily `backup sync` by skipping an already applied backup and avoiding redundant writes while still publishing local changes.
+- Preserve a member’s previous affiliation label when two organization aliases merge (#284).
 - Explain how to restore a replica after a backup merge fails because an X handle moved between accounts (#287).
+
+**Known issue [#287](https://github.com/steipete/birdclaw/issues/287)**
+
+Merging into an older archive can fail with `UNIQUE constraint failed: profiles.handle` after an X handle moves between accounts. The merge rolls back without changing the archive. **Only on a machine that holds a copy**, copy the database first, then run `birdclaw backup import <repo> --restore`. This replaces the local archive and deletes local-only rows.
 
 ## 0.19.1 - 2026-12-21
 

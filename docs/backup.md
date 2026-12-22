@@ -11,7 +11,7 @@ birdclaw can write the canonical SQLite store as deterministic JSONL shards that
 
 **Upgrade every machine sharing a backup to 0.19.0 or newer before any machine starts writing schema 9.** Versions before 0.19.0 cannot read schema 9.
 
-birdclaw 0.19.1 exports schema 8 and can validate and import schema 9. It joins the daily content and observation shards by row identity before applying the existing merge rules. To avoid downgrading a schema 9 checkout, export to a separate directory or use a pull-only replica.
+birdclaw 0.19.2 exports schema 8 and can validate and import schema 9. It joins the daily content and observation shards by row identity before applying the existing merge rules. To avoid downgrading a schema 9 checkout, export to a separate directory or use a pull-only replica.
 
 A newer, unsupported manifest stops backup operations with an instruction to upgrade birdclaw. Even `--no-validate` and `--restore` require a supported schema.
 
