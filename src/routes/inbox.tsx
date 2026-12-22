@@ -177,7 +177,7 @@ export function InboxRouteView({
 	return (
 		<>
 			<header className={pageHeaderClass}>
-				<div className={pageHeaderRowClass}>
+				<div className={cx(pageHeaderRowClass, "max-sm:flex-wrap")}>
 					<div className="flex min-w-0 flex-col">
 						<h1 className={pageTitleClass}>Inbox</h1>
 						<p className={pageSubtitleClass}>{subtitle}</p>
