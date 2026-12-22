@@ -1,8 +1,18 @@
 # CHANGELOG
 
-## 0.19.4 - Unreleased
+## 0.19.5 - Unreleased
+
+## 0.19.4 - 2026-12-22
+
+**Highlights:** In versions 0.11.1 through 0.19.3, `backup import "" --restore` could restore a backup from the working directory and delete tweets that exist only locally. Birdclaw now rejects the empty path before opening the archive.
+
+**Update your scripts.** If you want the default, omit the option instead of passing an empty value. If your script needs a specific account or backup path, stop when that value is blank. For values that start with a dash, use `--option=value`, for example `--min-score=-1`. Put `--` before positional arguments that start with a dash.
+
+**Upgrade every machine sharing a backup to 0.19.0 or newer before any machine starts writing schema 9.** Version 0.19.4 still writes schema 8.
 
 - Reject missing or blank CLI values and show help before running commands. Previously, `backup import "" --restore` could restore a backup from the working directory and delete local-only tweets.
+
+[npm](https://www.npmjs.com/package/birdclaw/v/0.19.4) · [Tarball](https://registry.npmjs.org/birdclaw/-/birdclaw-0.19.4.tgz) · [Integrity](https://registry.npmjs.org/birdclaw/0.19.4) · [Release checks](https://github.com/steipete/birdclaw/actions/workflows/release.yml?query=branch%3Av0.19.4)
 
 ## 0.19.3 - 2026-12-22
 
