@@ -49,6 +49,7 @@ export interface BirdclawConfig {
 		repoPath?: string;
 		remote?: string;
 		autoSync?: boolean;
+		readOnly?: boolean;
 		staleAfterSeconds?: number;
 	};
 }
@@ -143,6 +144,11 @@ export function getBirdclawConfig(): BirdclawConfig {
 
 function getConfigPath() {
 	return process.env.BIRDCLAW_CONFIG?.trim() || getBirdclawPaths().configPath;
+}
+
+// Publishing checks must observe a replica switch in a long-lived process.
+export function readBackupConfig() {
+	return parseConfigFile(getConfigPath()).backup;
 }
 
 export function writeBirdclawConfig(config: BirdclawConfig) {

@@ -126,7 +126,9 @@ Twitter still rejects pure OAuth2 block writes for many accounts, so `auto` is t
 
 ### `backup.*`
 
-See [Backup](backup.md). When `autoSync` is enabled, read commands pull + merge from Git only when the last check is stale, and data-changing commands push back automatically. Set `BIRDCLAW_BACKUP_AUTO_SYNC=0` to disable for one process.
+Set `backup.readOnly` to `true` for a [pull-only replica](backup.md#pull-only-replicas). Automatic checks can still merge remote changes into local SQLite. Birdclaw blocks pushes and exports to the configured checkout.
+
+By default, when `autoSync` is enabled, read commands pull + merge from Git only when the last check is stale, and data-changing commands push back automatically. Set `BIRDCLAW_BACKUP_AUTO_SYNC=0` to disable for one process.
 
 ## Environment variables
 

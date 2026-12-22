@@ -228,7 +228,9 @@ birdclaw backup export --repo ~/Projects/birdclaw-store --commit --push
 birdclaw backup sync --repo ~/Projects/backup-birdclaw --remote https://github.com/steipete/backup-birdclaw.git --json
 ```
 
-Shard contract:
+Set [`backup.readOnly`](backup.md#pull-only-replicas) to keep a replica pull-only. It can import backups and export a separate local copy. Explicit sync, all pushes and exports to its configured checkout are disabled.
+
+Schema 8 export paths:
 
 - tweets: `data/tweets/YYYY.jsonl`
 - tweet provenance: `data/tweet_sources.jsonl`

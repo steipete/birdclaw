@@ -69,7 +69,7 @@ Inspect recent runs:
 tail -n 5 ~/.birdclaw/audit/bookmarks-sync.jsonl | jq .
 ```
 
-After a successful refresh, the job runs the normal backup auto-sync path. If `~/.birdclaw/config.json` has `backup.autoSync` enabled, the changed local data is merged into the configured Git backup repo, committed, and pushed. The audit entry records that backup result so scheduled runs are inspectable later.
+After a successful refresh, the job runs the normal backup auto-sync path. If `~/.birdclaw/config.json` has `backup.autoSync` enabled, the changed local data is merged into the configured Git backup repo, committed, and pushed. On replicas with `backup.readOnly` enabled, the job only checks for incoming changes. The audit entry records that backup result so scheduled runs are inspectable later.
 
 ## `jobs install-bookmarks-launchd`
 

@@ -1,3 +1,4 @@
+import { parseBackupLayoutPath, partitionedBackupTable } from "./backup-layout";
 import { safeHttpUrl } from "./url-safety";
 
 export type BackupJsonValue =
@@ -1044,12 +1045,16 @@ export function adaptLegacyTweetState(
 	return { collections: nextCollections, timelineEdges: nextTimelineEdges };
 }
 
-export function backupCodecForPath(
+export function backupShardForPath(
 	relativePath: string,
+	schemaVersion: number | undefined,
 	codecs: readonly BackupTableCodec[] = BACKUP_TABLE_CODECS,
 ) {
 	const logicalPath = logicalBackupShardPath(relativePath);
-	const matches = codecs.filter((codec) => codec.matchesPath(logicalPath));
+	const layout = parseBackupLayoutPath(logicalPath);
+	const matches = codecs.filter((codec) =>
+		layout ? codec.name === layout.table : codec.matchesPath(logicalPath),
+	);
 	if (matches.length !== 1) {
 		throw new Error(
 			matches.length === 0
@@ -1057,7 +1062,24 @@ export function backupCodecForPath(
 				: `Multiple backup codecs own path: ${relativePath}`,
 		);
 	}
-	return matches[0] as BackupTableCodec;
+	const codec = matches[0] as BackupTableCodec;
+	if (
+		schemaVersion !== undefined &&
+		Boolean(layout) !==
+			(schemaVersion === 9 && partitionedBackupTable(codec.name))
+	) {
+		throw new Error(
+			`Backup path does not match schema version: ${relativePath}`,
+		);
+	}
+	return { codec, layout, logicalPath };
+}
+
+export function backupCodecForPath(
+	relativePath: string,
+	codecs: readonly BackupTableCodec[] = BACKUP_TABLE_CODECS,
+) {
+	return backupShardForPath(relativePath, undefined, codecs).codec;
 }
 
 export function buildBackupShardsFromRowSets(
@@ -1083,12 +1105,20 @@ export function buildBackupShardsFromRowSets(
 export function countBackupFiles(
 	files: ReadonlyArray<{ path: string; rows: number }>,
 	codecs: readonly BackupTableCodec[] = BACKUP_TABLE_CODECS,
+	schemaVersion?: number,
 ) {
 	const counts: Record<string, number> = {};
 	for (const file of files) {
 		if (!file.path.startsWith("data/")) continue;
-		const codec = backupCodecForPath(file.path, codecs);
-		const key = codec.countKey(logicalBackupShardPath(file.path));
+		const { codec, layout, logicalPath } = backupShardForPath(
+			file.path,
+			schemaVersion,
+			codecs,
+		);
+		if (layout?.observation) continue;
+		const key = layout
+			? codec.countKey(codec.shardPath({ kind: layout.kind ?? "unknown" }))
+			: codec.countKey(logicalPath);
 		counts[key] = (counts[key] ?? 0) + file.rows;
 	}
 	return counts;
