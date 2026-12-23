@@ -317,7 +317,7 @@ export function registerSearchCommands({
 				limit: Number(options.limit),
 			});
 			if (asJson()) print(items, true);
-			else console.log(formatLinkSearchItems(items));
+			else print(formatLinkSearchItems(items), false);
 		});
 
 	const linksCommand = program

@@ -30,6 +30,8 @@ birdclaw [global flags] <subcommand> [args]
 
 Global flags work before or after subcommands, for example `birdclaw --json db stats` and `birdclaw db stats --json`. Anywhere before `--`, `--help` or `-h` shows the most specific command's help and exits 0 without running it, even where an option expects a value. `birdclaw help backup import` also works. Help and version requests always return text.
 
+Text output shows control characters in names and messages as codes such as `\u001b`. Names stay on one line, while message bodies keep tabs and line breaks. Use `--json` for the original values.
+
 Every supplied option value and positional argument must be nonblank. Missing values, `""`, whitespace alone and forms like `--repo=` exit 2 before account selection or archive access. Omit optional arguments to use defaults, for example omit `--account` to use the configured account.
 
 For an option value starting with a dash, use `=` as in `--runtime-arg=--no-env-file` or `--min-score=-1`. Put `--` before dash-prefixed positional arguments. For example, `birdclaw search tweets -- --help` searches for the literal text `--help`. A literal `--json` after the separator also stays data.

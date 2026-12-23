@@ -16,6 +16,7 @@ import {
 import { resolveProfilesForIdsEffect } from "./profile-resolver";
 import type { ProfileResolveResult } from "./profile-resolver";
 import { listDmConversations } from "./dm-read-model";
+import { escapeLine } from "./text-output";
 import { listTimelineItems } from "./timeline-read-model";
 import { expandUrlsFromTextsEffect } from "./url-expansion";
 import type {
@@ -1019,13 +1020,13 @@ export function formatWhois(result: WhoisResult) {
 			}
 			lines.push("");
 			lines.push(
-				`${candidate.confidence}% @${profile.handle} (${profile.displayName})`,
+				`${candidate.confidence}% @${profile.handle} (${escapeLine(profile.displayName)})`,
 			);
-			lines.push(`Why: ${explainCandidate(candidate)}`);
+			lines.push(`Why: ${escapeLine(explainCandidate(candidate))}`);
 			lines.push(`Reasons: ${candidate.reasons.join(", ")}`);
 			lines.push(`Conversation: ${candidate.conversation.id}`);
 			for (const signal of candidate.profileEvidence.slice(0, 5)) {
-				lines.push(`Evidence: ${signal.kind}: ${signal.value}`);
+				lines.push(`Evidence: ${signal.kind}: ${escapeLine(signal.value)}`);
 			}
 			for (const evidence of candidate.evidence.slice(0, 3)) {
 				lines.push(

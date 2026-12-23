@@ -1,3 +1,4 @@
+import { escapeLine } from "#/lib/text-output";
 import { listStoredXListMembers, listStoredXLists } from "#/lib/x-lists";
 import type { CliCommandContext } from "./command-context";
 
@@ -23,13 +24,14 @@ export function registerListCommands({
 				print(items, true);
 				return;
 			}
-			console.log(
+			print(
 				items
 					.map(
 						(item) =>
-							`${item.name}\t${item.listId}\t${item.membershipStatus}\t${String(item.memberResultCount)}/${item.memberCount === undefined ? "?" : String(item.memberCount)}`,
+							`${escapeLine(item.name)}\t${item.listId}\t${item.membershipStatus}\t${String(item.memberResultCount)}/${item.memberCount === undefined ? "?" : String(item.memberCount)}`,
 					)
 					.join("\n"),
+				false,
 			);
 		});
 
@@ -54,13 +56,14 @@ export function registerListCommands({
 				print(result, true);
 				return;
 			}
-			console.log(
+			print(
 				result.items
 					.map(
 						(item) =>
-							`@${item.profile.handle}\t${item.externalUserId}\t${item.current ? "current" : "ended"}`,
+							`@${escapeLine(item.profile.handle)}\t${item.externalUserId}\t${item.current ? "current" : "ended"}`,
 					)
 					.join("\n"),
+				false,
 			);
 		});
 }
