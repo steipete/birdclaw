@@ -2,6 +2,7 @@
 
 ## 0.19.5 - Unreleased
 
+- Backup guide: check for possible tweet author mismatches after merging archives from different X accounts. Thanks @steipete (#283).
 - Text output: show control characters in names and messages as codes and keep labels on one line.
 
 ## 0.19.4 - 2026-12-22
