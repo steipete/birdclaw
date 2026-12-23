@@ -20,6 +20,7 @@ import {
 	type SearchDiscussionOptions,
 	type SearchDiscussionSource,
 } from "#/lib/search-discussion";
+import { escapeLine, escapeText } from "#/lib/text-output";
 import type { TweetSearchMode } from "#/lib/tweet-search-live";
 
 const digestDateSchema = z.union([
@@ -45,7 +46,7 @@ export function registerAnalysisCommands({
 			asJson
 				? undefined
 				: (delta) => {
-						process.stdout.write(delta);
+						process.stdout.write(escapeText(delta));
 					},
 			asJson,
 		).then((result) => {
@@ -351,7 +352,7 @@ export function registerAnalysisCommands({
 							if (event.type === "status")
 								process.stderr.write(
 									event.detail
-										? `${event.label}: ${event.detail}\n`
+										? `${event.label}: ${escapeLine(event.detail)}\n`
 										: `${event.label}\n`,
 								);
 						},

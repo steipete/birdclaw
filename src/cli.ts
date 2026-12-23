@@ -28,6 +28,7 @@ import { registerShowCommands } from "#/cli/register-show";
 import { registerStorageCommands } from "#/cli/register-storage";
 import { registerSyncCommands } from "#/cli/register-sync";
 import { closeDatabase } from "#/lib/db";
+import { escapeText } from "#/lib/text-output";
 import {
 	captureCliPerformance,
 	writeCliPerformance,
@@ -128,7 +129,9 @@ export async function runCliMain(argv = process.argv) {
 		const json = args
 			.slice(0, separator < 0 ? undefined : separator)
 			.includes("--json");
-		console.error(json ? JSON.stringify({ error: message }) : message);
+		console.error(
+			json ? JSON.stringify({ error: message }) : escapeText(message),
+		);
 		process.exitCode = error instanceof CommanderError ? 2 : 1;
 	}
 }

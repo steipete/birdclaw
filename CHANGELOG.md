@@ -2,6 +2,8 @@
 
 ## 0.19.5 - Unreleased
 
+- Text output: show control characters in names and messages as codes and keep labels on one line.
+
 ## 0.19.4 - 2026-12-22
 
 **Highlights:** In versions 0.11.1 through 0.19.3, `backup import "" --restore` could restore a backup from the working directory and delete tweets that exist only locally. Birdclaw now rejects the empty path before opening the archive.
