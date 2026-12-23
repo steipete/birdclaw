@@ -129,7 +129,9 @@ birdclaw backup import ~/Projects/birdclaw-store --json
 
 Validates the backup first (unless `--no-validate`), then merge-imports rows into local SQLite. Local-only rows are preserved by default.
 
-Merge-import folds legacy profile rows with proven numeric X identities into their canonical profiles after importing all references. Current canonical handles and mutable state are preserved unless matching imported profile snapshots establish a newer state; unproven legacy rows remain separate and receive reserved handles when necessary to avoid collisions.
+**Keep backups from different X accounts in separate archives.** In older backups, `profile_me` is local to the exporting archive. A merge can silently attach another account’s tweets to the local owner, even if the handles differ ([#283](https://github.com/steipete/birdclaw/issues/283)). If you already merged archives, [check tweet authors](#check-tweet-authors) before syncing again.
+
+Merge-import folds legacy profile rows with proven numeric X identities into their canonical profiles after importing all references. Current canonical handles and mutable state are preserved unless matching imported profile snapshots establish a newer state; unproven legacy rows with distinct keys receive reserved handles when necessary to avoid collisions.
 
 `--restore` restores exactly from backup and **deletes local portable rows first**. Use it when you want a known-clean state from the backup, e.g. on a new machine. The older `--replace` spelling remains as a deprecated alias.
 
@@ -142,6 +144,38 @@ The FTS5 shadow tables for tweets and DMs are rebuilt from the JSONL text after 
 The portable database fingerprint is computed after the write transaction commits and streams rows in canonical order inside a read snapshot. Large first imports therefore keep bounded memory, do not hold the SQLite write lock while producing the verification hash, and remain atomically usable even while the fingerprint is being calculated.
 
 Revision topology reconciliation visits only multi-revision or explicitly edge-connected components. Canonical singleton revisions are imported directly instead of each triggering an identical recursive component query and rewrite.
+
+### Check tweet authors
+
+Open a consistent offline copy of the Birdclaw database with `sqlite3 -readonly path/to/copy.sqlite`. Run this query locally. It reads retained timeline, collection and revision payloads and prints only IDs and counts. It can take time and temporary disk space on a large archive.
+
+```sql
+WITH payloads(tweet, body) AS (
+  SELECT tweet_id, raw_json FROM tweet_account_edges
+  UNION ALL SELECT tweet_id, raw_json FROM tweet_collections
+  UNION ALL SELECT revision_id, payload_json FROM tweet_revisions
+), valid AS (
+  SELECT tweet, CASE WHEN json_valid(body) THEN body ELSE '{}' END AS p FROM payloads
+), evidence AS (
+  SELECT tweet, json_extract(p, '$.author_id') AS author
+  FROM valid
+  WHERE json_type(p, '$.id') = 'text' AND json_extract(p, '$.id') = tweet
+    AND json_type(p, '$.author_id') = 'text'
+    AND json_extract(p, '$.author_id') GLOB '[1-9]*'
+    AND json_extract(p, '$.author_id') NOT GLOB '*[^0-9]*'
+)
+SELECT t.id, t.author_profile_id, count(DISTINCT e.author) AS distinct_authors,
+       CASE WHEN count(DISTINCT e.author) = 1 THEN min(e.author) END AS payload_author
+FROM tweets t JOIN evidence e ON e.tweet = t.id
+GROUP BY t.id, t.author_profile_id
+HAVING count(DISTINCT e.author) > 1
+    OR t.author_profile_id <> ('profile_user_' || min(e.author))
+ORDER BY t.id;
+```
+
+Each result needs review. A single `payload_author` means the stored profile key differs from the expected `profile_user_<id>`. A legacy key can still identify the right person. Compare the numeric X ID on the original tweet with the profile’s raw ID. Handles can change owners, and the account that fetched a tweet may belong to someone else.
+
+When `distinct_authors` exceeds one, the retained payloads disagree. Leave the row intact. The query skips payloads without an exact string tweet ID and a positive decimal string `author_id`. It cannot detect an error if the evidence is missing or the stored key already matches the payload but the profile itself is wrong. An empty result does not establish that every attribution is correct.
 
 ## `backup validate`
 
