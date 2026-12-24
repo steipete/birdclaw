@@ -6,6 +6,7 @@ import { Effect } from "effect";
 import type { Database } from "./sqlite";
 import { requestPassiveCheckpoint } from "./db";
 import type { BackupFileManifest } from "./backup";
+import { exportedSelfId } from "./backup-identity";
 import {
 	assertBackupPathInsideRealRootEffect,
 	assertNoSymlinkAncestorEffect,
@@ -135,17 +136,21 @@ function stageShards(db: Database, stagingPath: string, maxBytes: number) {
 		part.hash.update(line);
 	}
 
-	db.readTransaction(() => {
+	const selfUserId = db.readTransaction(() => {
 		for (const codec of BACKUP_TABLE_CODECS) {
 			for (const raw of db.prepare(codec.exportSql).iterate()) {
 				const row = toJsonRecord(raw as Record<string, unknown>);
 				append(codec.shardPath(row), row);
 			}
 		}
+		return exportedSelfId(db);
 	})();
 	requestPassiveCheckpoint(db);
 	flush();
-	return [...shards.entries()].sort(([a], [b]) => a.localeCompare(b));
+	return {
+		selfUserId,
+		shards: [...shards.entries()].sort(([a], [b]) => a.localeCompare(b)),
+	};
 }
 
 export function writeBackupShardsEffect(
@@ -157,7 +162,9 @@ export function writeBackupShardsEffect(
 		const data = path.join(stagingPath, "data");
 		yield* assertNoSymlinkAncestorEffect(stagingPath, data);
 		yield* assertBackupPathInsideRealRootEffect(stagingPath, data);
-		const shards = yield* trySync(() => stageShards(db, stagingPath, maxBytes));
+		const { shards, selfUserId } = yield* trySync(() =>
+			stageShards(db, stagingPath, maxBytes),
+		);
 		// Release the WAL snapshot before syncing files, validation or publication.
 		const files: BackupFileManifest[] = [];
 		for (const [logicalPath, { parts }] of shards) {
@@ -192,6 +199,6 @@ export function writeBackupShardsEffect(
 				});
 			}
 		}
-		return files;
+		return { files, selfUserId };
 	});
 }

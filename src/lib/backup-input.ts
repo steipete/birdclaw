@@ -127,7 +127,8 @@ export function stageBackupImportEffect(
 			const { codec, layout } = yield* trySync(() =>
 				backupShardForPath(relative, manifest.schemaVersion),
 			);
-			// Singleton revisions only fill missing payloads and advance timestamps.
+			let table: string = codec.name;
+			// A previously applied revision still provides author evidence.
 			// Never omit members of a graph or either half of a schema 9 join.
 			if (
 				manifest.schemaVersion === 8 &&
@@ -135,7 +136,8 @@ export function stageBackupImportEffect(
 				(codec.name === "tweet_revisions" || codec.name === "fxtwitter_fetches")
 			) {
 				partial = true;
-				continue;
+				if (codec.name === "fxtwitter_fetches") continue;
+				table = "retained_revisions";
 			}
 			const filePath = yield* trySync(() =>
 				resolveBackupFilePath(repoPath, relative),
@@ -146,7 +148,7 @@ export function stageBackupImportEffect(
 					if (!line.trim()) return;
 					const row = JSON.parse(line) as BackupJsonRecord;
 					const identity = layout ? joins.add(layout, row, line) : null;
-					if (!layout?.observation) insert.run(codec.name, identity, line);
+					if (!layout?.observation) insert.run(table, identity, line);
 				}),
 			);
 		}
@@ -168,7 +170,10 @@ export function* inputRows(scratch: Database, table: string) {
 	}>;
 	for (const { payload, observation } of rows) {
 		const row = JSON.parse(payload) as BackupJsonRecord;
-		if (observation) Object.assign(row, JSON.parse(observation));
-		yield row;
+		// The join uses the original identity, but the staged body owns any
+		// translated keys. Observation-only fields are absent from the body.
+		yield observation
+			? ({ ...JSON.parse(observation), ...row } as BackupJsonRecord)
+			: row;
 	}
 }

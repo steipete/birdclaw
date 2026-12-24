@@ -109,6 +109,7 @@ export interface BackupFileManifest {
 }
 
 export interface BackupManifest {
+	selfUserId?: string;
 	app: "birdclaw";
 	schemaVersion: number;
 	generatedAt: string;
@@ -2909,7 +2910,7 @@ function exportBackupUnlockedEffect({
 			const marker = push
 				? yield* trySync(() => beginPublication(database, expectedHash))
 				: undefined;
-			const files = yield* writeBackupShardsEffect(
+			const { files, selfUserId } = yield* writeBackupShardsEffect(
 				database,
 				stagingPath,
 				maxBytes,
@@ -2919,6 +2920,7 @@ function exportBackupUnlockedEffect({
 			const counts = yield* trySync(() => countBackupFiles(files));
 			const backupHash = yield* trySync(() => computeBackupHash(files));
 			const manifest: BackupManifest = {
+				...(selfUserId ? { selfUserId } : {}),
 				app: "birdclaw",
 				schemaVersion: BACKUP_SCHEMA_VERSION,
 				generatedAt:
@@ -3122,7 +3124,7 @@ function importBackupUnlockedEffect(
 						appliedBackup(writeDb)?.backupHash !== previous?.backupHash
 					)
 						throw new BackupStateChanged();
-					mergeBackupRows(writeDb, scratch, manifest.schemaVersion, mode);
+					mergeBackupRows(writeDb, scratch, manifest, mode, resolvedRepoPath);
 					if (validation) rememberImport(writeDb, manifest);
 					else forgetAppliedBackup(writeDb);
 				}, database).pipe(
