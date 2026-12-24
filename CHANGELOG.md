@@ -1,10 +1,22 @@
 # CHANGELOG
 
-## 0.19.5 - Unreleased
+## 0.19.5 - 2026-12-23
+
+**Highlights:** In versions 0.2.0 through 0.19.4, merging backups from **different X accounts** could put one person’s tweets under the other person’s name. Each archive calls its owner `profile_me`. Birdclaw now uses the numeric X ID to tell owners apart ([#283](https://github.com/steipete/birdclaw/issues/283)).
+
+If you’ve only merged backups of the same account, you don’t need to do anything. If you’ve merged different accounts, [check tweet authors](https://birdclaw.sh/backup.html#check-tweet-authors) before syncing again. **Upgrading does not repair earlier mix-ups.**
+
+When you merge a backup that uses `profile_me` into an archive that already contains data, Birdclaw needs both owners’ numeric X IDs. If either ID is unknown, the merge stops before writing anything. Make sure both archives have the correct account IDs, then export again with 0.19.5 and retry the merge.
+
+New exports record the owner’s numeric X ID in `selfUserId` when known. Version 0.19.5 still writes schema 8, so 0.19.4 can read these backups.
+
+**Upgrade every machine sharing a backup to 0.19.0 or newer before any machine starts writing schema 9.**
 
 - Backup import: separate different owners by numeric X ID when a backup uses `profile_me`. Refuse ambiguous self references in populated archives while allowing unrelated historical ID conflicts (#283).
 - Backup guide: check for possible tweet author mismatches after merging archives from different X accounts (#283).
 - Text output: show control characters in names and messages as codes and keep labels on one line.
+
+[npm](https://www.npmjs.com/package/birdclaw/v/0.19.5) · [Tarball](https://registry.npmjs.org/birdclaw/-/birdclaw-0.19.5.tgz) · [Integrity](https://registry.npmjs.org/birdclaw/0.19.5) · [Release checks](https://github.com/steipete/birdclaw/actions/workflows/release.yml?query=branch%3Av0.19.5)
 
 ## 0.19.4 - 2026-12-22
 
