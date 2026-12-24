@@ -3110,7 +3110,7 @@ function importBackupUnlockedEffect(
 
 		const db = yield* withBackupScratch((scratch) =>
 			Effect.gen(function* () {
-				const partial = yield* stageBackupImportEffect(
+				const { partial, source } = yield* stageBackupImportEffect(
 					scratch,
 					resolvedRepoPath,
 					manifest,
@@ -3124,7 +3124,14 @@ function importBackupUnlockedEffect(
 						appliedBackup(writeDb)?.backupHash !== previous?.backupHash
 					)
 						throw new BackupStateChanged();
-					mergeBackupRows(writeDb, scratch, manifest, mode, resolvedRepoPath);
+					mergeBackupRows(
+						writeDb,
+						scratch,
+						manifest,
+						mode,
+						resolvedRepoPath,
+						source,
+					);
 					if (validation) rememberImport(writeDb, manifest);
 					else forgetAppliedBackup(writeDb);
 				}, database).pipe(

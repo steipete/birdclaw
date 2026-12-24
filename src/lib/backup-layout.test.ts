@@ -35,7 +35,11 @@ it("restores the same portable database from schema 8 and split schema 9 fixture
 	const db = h.db;
 	insertTestAccount(db);
 	insertTestProfile(db);
-	insertTestTweet(db, { createdAt: "1970-01-01T00:00:00.000Z", likeCount: 17 });
+	insertTestTweet(db, {
+		authorProfileId: "profile_me",
+		createdAt: "1970-01-01T00:00:00.000Z",
+		likeCount: 17,
+	});
 	insertTestDmConversation(db);
 	insertTestDmMessage(db);
 	recordProfileSnapshot(db, "profile:test", "bird", "2026-01-01T00:00:00Z");
