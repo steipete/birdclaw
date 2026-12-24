@@ -3,6 +3,7 @@ import { createReadStream } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import { Effect } from "effect";
 import NativeSqliteDatabase, { type Database } from "./sqlite";
+import { BackupSource } from "./backup-identity";
 import type { BackupManifest } from "./backup";
 import {
 	assertReadableBackupFileEffect,
@@ -119,6 +120,7 @@ export function stageBackupImportEffect(
 		const applied = new Map(
 			previous?.files.map((file) => [file.path, file.sha256]),
 		);
+		const source = new BackupSource();
 		let partial = false;
 		for (const { path: relative, sha256 } of [...manifest.files].sort((a, b) =>
 			a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
@@ -127,8 +129,7 @@ export function stageBackupImportEffect(
 			const { codec, layout } = yield* trySync(() =>
 				backupShardForPath(relative, manifest.schemaVersion),
 			);
-			let table: string = codec.name;
-			// A previously applied revision still provides author evidence.
+			// Singleton revisions only fill missing payloads and advance timestamps.
 			// Never omit members of a graph or either half of a schema 9 join.
 			if (
 				manifest.schemaVersion === 8 &&
@@ -136,8 +137,7 @@ export function stageBackupImportEffect(
 				(codec.name === "tweet_revisions" || codec.name === "fxtwitter_fetches")
 			) {
 				partial = true;
-				if (codec.name === "fxtwitter_fetches") continue;
-				table = "retained_revisions";
+				continue;
 			}
 			const filePath = yield* trySync(() =>
 				resolveBackupFilePath(repoPath, relative),
@@ -148,16 +148,23 @@ export function stageBackupImportEffect(
 					if (!line.trim()) return;
 					const row = JSON.parse(line) as BackupJsonRecord;
 					const identity = layout ? joins.add(layout, row, line) : null;
-					if (!layout?.observation) insert.run(table, identity, line);
+					if (!layout?.observation) {
+						source.observe(codec.name, row);
+						insert.run(codec.name, identity, line);
+					}
 				}),
 			);
 		}
 		yield* trySync(joins.finish);
-		return partial;
+		return { partial, source };
 	});
 }
 
-export function* inputRows(scratch: Database, table: string) {
+export function* inputRows(
+	scratch: Database,
+	table: string,
+	translate?: (name: string, row: BackupJsonRecord) => BackupJsonRecord,
+) {
 	const rows = scratch
 		.prepare(`
 		select input.payload, k.observation from input
@@ -170,10 +177,7 @@ export function* inputRows(scratch: Database, table: string) {
 	}>;
 	for (const { payload, observation } of rows) {
 		const row = JSON.parse(payload) as BackupJsonRecord;
-		// The join uses the original identity, but the staged body owns any
-		// translated keys. Observation-only fields are absent from the body.
-		yield observation
-			? ({ ...JSON.parse(observation), ...row } as BackupJsonRecord)
-			: row;
+		if (observation) Object.assign(row, JSON.parse(observation));
+		yield translate ? translate(table, row) : row;
 	}
 }

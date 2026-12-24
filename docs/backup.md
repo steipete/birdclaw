@@ -103,7 +103,7 @@ What `sync` does:
 4. exports the local union back into deterministic text shards
 5. commits and pushes the backup repo
 
-A successful push or validated import records the manifest in the local database. Sync still checks the checkout, validates the backup, exports local changes and pushes when the schema 8 hash matches. If publication stops before the database records success, the next normal sync runs the full merge. Push-only retries still use their separate receipt.
+A successful push or validated import records the manifest in the local database. An explicit `backup import` always imports, even if the hash matches. Sync still checks the checkout, validates the backup, exports local changes and pushes when the schema 8 hash matches. If publication stops before the database records success, the next normal sync runs the full merge. Push-only retries still use their separate receipt.
 
 For a changed schema 8 backup, sync can skip identical shards of immutable fetch records and singleton tweet revisions. Revision chains or edges require the complete input. Mutable rows, profile references and schema 9 observation joins use the full merge rules. Identical merged values avoid unnecessary SQLite updates.
 
@@ -129,13 +129,15 @@ birdclaw backup import ~/Projects/birdclaw-store --json
 
 Validates the backup first (unless `--no-validate`), then merge-imports rows into local SQLite. Local-only rows are preserved by default.
 
-A legacy `profile_me` key belongs to one archive. Before writing, merge resolves that key using numeric X IDs recorded in the backup’s profile, account records and manifest. A changed handle or the account that collected a tweet cannot prove its author. New exports include `selfUserId` in the schema 8 manifest when the ID is known.
+The legacy `profile_me` key belongs to the archive that wrote it. An empty destination accepts the backup. If the incoming rows never reference `profile_me`, or both archives have the same proven owner, Birdclaw applies the usual merge rules. Old contacts and snapshots with conflicting IDs do not block a merge.
 
-For another owner, Birdclaw translates incoming self references to `profile_user_<id>` and keeps the local self profile intact. Account keys such as `primary` are local too. Likes, bookmarks, Lists and DMs follow their mapped account, with explicit numeric owners preserved. Existing same-owner merges can still consolidate the local self when its numeric profile arrives.
+Birdclaw checks each archive’s manifest `selfUserId`, default account’s numeric X ID and the raw X ID on `profile_me` itself. Conflicting IDs make that owner unknown. Handles and the account that collected a tweet cannot establish ownership. New schema 8 exports include `selfUserId` when known.
 
-**Merging a backup without a provable self owner into a populated archive is refused.** Re-export with a current Birdclaw version that has the account’s X ID, or keep the archives separate. An empty archive can accept an unidentified legacy self. Conflicting identity evidence can still stop the import.
+When the owners differ, Birdclaw translates incoming `profile_me` references to `profile_user_<id>`. If both archives call different accounts `primary`, their rows get separate account keys. Explicit numeric IDs and DM direction stay intact.
 
-This change prevents new mix-ups. It leaves existing attributions alone. For archives merged with earlier versions, [check tweet authors](#check-tweet-authors) before syncing again ([#283](https://github.com/steipete/birdclaw/issues/283)).
+**A merge into a populated archive stops before writing if the backup uses `profile_me` and either owner is unknown.** A cross-owner merge also stops if an account key collides and either account lacks a numeric ID. Re-export with a current Birdclaw version that knows the account’s X ID, keep the archives separate, or use `--restore` on a disposable copy.
+
+Birdclaw does not repair past attribution errors. For archives merged with earlier versions, [check tweet authors](#check-tweet-authors) before syncing again ([#283](https://github.com/steipete/birdclaw/issues/283)).
 
 `--restore` restores exactly from backup and **deletes local portable rows first**. Use it when you want a known-clean state from the backup, e.g. on a new machine. The older `--replace` spelling remains as a deprecated alias.
 
@@ -217,7 +219,7 @@ When `autoSync` is enabled:
 - web startup and API reads serve the current local SQLite snapshot immediately and request the stale backup check in the background
 - stale checks compare the manifest `backupHash` and skip validation/import when the already-applied backup is unchanged
 - after a changed backup import, Birdclaw reopens its read pool and requests a passive WAL checkpoint
-- data-changing commands (compose, sync, blocks, mutes, etc.) run a full backup sync afterward
+- on a writable backup, data-changing commands run the same full sync as `backup sync` afterward
 - a changed import still uses synchronous SQLite work in the server process, so concurrent requests may briefly pause while that import commits; use a separate scheduled updater when strict isolation is required
 
 ### Pull-only replicas

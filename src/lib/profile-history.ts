@@ -70,20 +70,17 @@ export function recordProfileSnapshot(
 	profileId: string,
 	source = "x_profile",
 	observedAt = new Date().toISOString(),
-	incomingProfile?: Record<string, unknown>,
 ) {
-	const profile =
-		incomingProfile ??
-		(db
-			.prepare(
-				`
+	const profile = db
+		.prepare(
+			`
       select id, handle, display_name, bio, location, url, verified_type,
         followers_count, following_count, raw_json
       from profiles
       where id = ?
       `,
-			)
-			.get(profileId) as Record<string, unknown> | undefined);
+		)
+		.get(profileId) as Record<string, unknown> | undefined;
 	if (!profile) {
 		return null;
 	}
@@ -107,11 +104,7 @@ export function recordProfileSnapshot(
 			label: affiliation.label ?? null,
 		})),
 	};
-	// An imported legacy state may differ only in raw fields such as a
-	// pin. Keep its identity separate from the canonical live observation.
-	const hash = profileSnapshotHash(
-		incomingProfile ? { ...snapshot, raw: profile.raw_json } : snapshot,
-	);
+	const hash = profileSnapshotHash(snapshot);
 
 	db.prepare(
 		`
@@ -184,44 +177,28 @@ function snapshotPayload(
 	};
 }
 
-function rekeyedSnapshotHash(
+export function translateSnapshotOrganization(
 	row: Record<string, unknown>,
-	previous: unknown[],
-	next: unknown[],
-	translatedSelf = false,
+	from: string,
+	to?: string,
 ) {
-	const raw = row.raw_json;
-	const includesRaw =
-		translatedSelf ||
-		row.snapshot_hash ===
-			profileSnapshotHash({ ...snapshotPayload(row, previous), raw });
-	const payload = snapshotPayload(row, next);
-	return profileSnapshotHash(includesRaw ? { ...payload, raw } : payload);
-}
-
-export function remapBackupSnapshot(
-	row: Record<string, unknown>,
-	resolveOrganization: (key: string) => string,
-	preserveRaw: boolean,
-) {
-	let changed = preserveRaw;
-	const previous = parseJsonArray(row.affiliations_json);
-	const next = previous.map((item) => {
-		if (
-			!item ||
-			typeof item !== "object" ||
-			!("organizationProfileId" in item) ||
-			typeof item.organizationProfileId !== "string"
+	const entries = parseJsonArray(row.affiliations_json);
+	if (
+		!entries.some(
+			(item) =>
+				item &&
+				typeof item === "object" &&
+				"organizationProfileId" in item &&
+				item.organizationProfileId === from,
 		)
-			return item;
-		const key = resolveOrganization(item.organizationProfileId);
-		if (key === item.organizationProfileId) return item;
-		changed = true;
-		return { ...item, organizationProfileId: key };
-	});
-	if (!changed) return;
-	row.affiliations_json = JSON.stringify(next);
-	row.snapshot_hash = rekeyedSnapshotHash(row, previous, next, true);
+	)
+		return false;
+	if (to) {
+		const next = rewriteSnapshotAffiliations(entries, from, to);
+		row.affiliations_json = JSON.stringify(next);
+		row.snapshot_hash = profileSnapshotHash(snapshotPayload(row, next));
+	}
+	return true;
 }
 
 export function rekeyProfileSnapshots(
@@ -250,18 +227,14 @@ export function rekeyProfileSnapshots(
 			targetProfileId !== row.profile_id ||
 			stableJson(rewrittenAffiliations) !== stableJson(affiliations);
 		if (!changed) continue;
+		const payload = snapshotPayload(row, rewrittenAffiliations);
 		changedRows.push({
 			originalProfileId: String(row.profile_id),
 			originalHash: String(row.snapshot_hash),
 			row: {
 				...row,
 				profile_id: targetProfileId,
-				snapshot_hash: rekeyedSnapshotHash(
-					row,
-					affiliations,
-					rewrittenAffiliations,
-					oldProfileId === "profile_me",
-				),
+				snapshot_hash: profileSnapshotHash(payload),
 				affiliations_json: JSON.stringify(rewrittenAffiliations),
 			},
 		});
