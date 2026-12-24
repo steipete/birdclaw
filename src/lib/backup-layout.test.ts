@@ -142,6 +142,21 @@ it("restores the same portable database from schema 8 and split schema 9 fixture
 		expect(imported.fingerprint).toEqual(expected);
 	}
 
+	// Both halves identify the original key. The observation must not put
+	// a translated row back on the destination's account.
+	h.switchHome();
+	insertTestAccount(h.db, { externalUserId: "2000", handle: "@other" });
+	await importBackup({ repoPath: replica, db: h.db });
+	for (const table of ["tweet_collections", "tweet_account_edges"])
+		expect(h.db.prepare(`select account_id from ${table}`).get()).toEqual({
+			account_id: "account_x_1000",
+		});
+	expect(
+		h.db.prepare("select seen_count from tweet_account_edges").get(),
+	).toEqual({ seen_count: 3 });
+	h.switchHome();
+	await importBackup({ repoPath: replica, db: h.db, mode: "replace" });
+
 	const before = readFileSync(manifestPath);
 	await expect(exportBackup({ repoPath: replica })).rejects.toThrow(
 		"Cannot overwrite schema 9",

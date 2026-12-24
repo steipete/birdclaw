@@ -2,6 +2,7 @@
 
 ## 0.19.5 - Unreleased
 
+- Backup import: keep different X accounts separate by numeric ID and refuse merges into populated archives when the legacy self owner cannot be proven. Thanks @steipete (#283).
 - Backup guide: check for possible tweet author mismatches after merging archives from different X accounts. Thanks @steipete (#283).
 - Text output: show control characters in names and messages as codes and keep labels on one line.
 

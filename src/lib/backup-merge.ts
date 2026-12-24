@@ -1,5 +1,6 @@
 import type { Database } from "./sqlite";
-import type { BackupImportMode } from "./backup";
+import type { BackupImportMode, BackupManifest } from "./backup";
+import { prepareBackupIdentity, rememberBackupOwner } from "./backup-identity";
 import { inputRows } from "./backup-input";
 import {
 	BACKUP_TABLE_CODECS,
@@ -7,7 +8,6 @@ import {
 	type BackupJsonRecord as JsonRecord,
 } from "./backup-table-codecs";
 import { getImportRepository } from "./import-repository";
-import { resolveLiveSyncAccount } from "./live-sync-engine";
 import {
 	finalizeBackupProfileRows,
 	reconcileBackupProfileRows,
@@ -109,12 +109,18 @@ function reconcileRevisions(db: Database, scratch: Database) {
 export function mergeBackupRows(
 	db: Database,
 	scratch: Database,
-	version: number,
+	manifest: BackupManifest,
 	mode: BackupImportMode,
+	repoPath: string,
 ) {
+	const version = manifest.schemaVersion;
 	const repository = getImportRepository(db);
 	if (mode === "replace") repository.clearBackupImport();
 	if (version < 2) migrateLegacyTweets(scratch);
+	const identity =
+		mode === "merge"
+			? prepareBackupIdentity(db, scratch, manifest, repoPath)
+			: undefined;
 	scratch.exec(`
 		create table revisions(root text, id text, rank integer, seen text);
 		create index chain on revisions(root,rank,id);
@@ -127,7 +133,7 @@ export function mergeBackupRows(
 	const codecs = [...BACKUP_TABLE_CODECS].sort(
 		(a, b) => a.merge.order - b.merge.order,
 	);
-	for (const { name, merge } of codecs) {
+	function importTable({ name, merge }: (typeof codecs)[number]) {
 		let rows: Iterable<JsonRecord> =
 			name === "tweet_revision_edges"
 				? revisionEdges(scratch, version)
@@ -136,11 +142,14 @@ export function mergeBackupRows(
 			const prepared = reconcileBackupProfileRows({
 				db,
 				scratch,
+				protectedProfiles: identity?.protectedProfiles,
 				profileRows: () => inputRows(scratch, "profiles"),
 				profileSnapshotRows: inputRows(scratch, "profile_snapshots"),
-				selectedAccount: db.prepare("select 1 from accounts limit 1").get()
-					? resolveLiveSyncAccount(db)
-					: undefined,
+				isForeignProfile: identity?.isForeignProfile,
+				foldOwner: identity?.foldOwner,
+				organizations: identity?.organizations,
+				discoverSelf: identity?.discoverSelf,
+				verifiedSelf: identity?.verifiedSelf,
 			});
 			rows = prepared.rows;
 			plans = prepared.legacyProfileMergePlans;
@@ -186,8 +195,24 @@ export function mergeBackupRows(
 		}
 		flush();
 	}
+	// Profile scores and observations have polymorphic keys. Apply their
+	// usual conflict rules only after the surviving profile key is known.
+	const metadata = (codec: (typeof codecs)[number]) =>
+		Boolean(
+			identity &&
+			(codec.name === "ai_scores" || codec.name === "fxtwitter_observations"),
+		);
+	for (const codec of codecs) if (!metadata(codec)) importTable(codec);
 	if (mode === "merge")
-		finalizeBackupProfileRows({ db, legacyProfileMergePlans: plans });
+		finalizeBackupProfileRows({
+			db,
+			legacyProfileMergePlans: plans,
+			protectedProfiles: identity?.protectedProfiles,
+		});
+	identity?.finishSelfFold();
+	if (mode === "replace" && manifest.selfUserId)
+		rememberBackupOwner(db, manifest.selfUserId);
+	for (const codec of codecs) if (metadata(codec)) importTable(codec);
 	reconcileRevisions(db, scratch);
 	reconcileTweetTombstones(db);
 }

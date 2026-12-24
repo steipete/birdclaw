@@ -45,14 +45,20 @@ interface SelectedAccountIdentity {
 	isDefault: boolean;
 }
 
+interface VerifiedBackupSelf {
+	externalUserId: string;
+	username?: string;
+}
+
 export interface BackupLegacyProfileMergePlan {
 	profileId: string;
 	incomingProfileRow: PortableProfileRow;
 	incomingHandle: string;
 	incomingRawJson: string;
 	existingRawJson?: string;
+	existingSelf?: ProfileRow;
 	incomingLastSeenAt: string | null;
-	selectedAccount?: SelectedAccountIdentity;
+	verifiedSelf?: VerifiedBackupSelf;
 	canonicalProfileId?: string;
 	externalUserId?: string;
 }
@@ -263,6 +269,7 @@ function liveProfileStateLastSeenAt(
 	db: Database,
 	profileId: string,
 	row: Record<string, unknown>,
+	matchRaw = false,
 ) {
 	const state = normalizeProfileSnapshotState(row);
 	const match = db
@@ -278,7 +285,7 @@ function liveProfileStateLastSeenAt(
 			   and url is ?
 			   and verified_type is ?
 			   and followers_count = ?
-			   and following_count = ?`,
+			   and following_count = ? and (? = 0 or raw_json = ?)`,
 		)
 		.get(
 			profileId,
@@ -290,6 +297,8 @@ function liveProfileStateLastSeenAt(
 			state.verifiedType,
 			state.followersCount,
 			state.followingCount,
+			matchRaw ? 1 : 0,
+			String(row.raw_json ?? "{}"),
 		) as { last_seen_at: string | null } | undefined;
 	return match?.last_seen_at ?? null;
 }
@@ -358,13 +367,23 @@ export function reconcileBackupProfileRows({
 	scratch,
 	profileRows,
 	profileSnapshotRows,
-	selectedAccount,
+	protectedProfiles,
+	isForeignProfile,
+	foldOwner,
+	organizations,
+	discoverSelf,
+	verifiedSelf,
 }: {
 	db: Database;
 	scratch: Database;
 	profileRows: () => Iterable<PortableProfileRow>;
 	profileSnapshotRows: Iterable<PortableProfileRow>;
-	selectedAccount?: SelectedAccountIdentity;
+	protectedProfiles?: ReadonlySet<string>;
+	isForeignProfile?: (profileId: string) => boolean;
+	foldOwner?: string;
+	organizations?: ReadonlyMap<string, ReadonlySet<string>>;
+	discoverSelf?: boolean;
+	verifiedSelf?: VerifiedBackupSelf;
 }) {
 	const importedLastSeen = indexImportedProfileSnapshotRecency(
 		scratch,
@@ -412,7 +431,7 @@ export function reconcileBackupProfileRows({
 				typeof incoming.raw_json === "string" ? incoming.raw_json : "{}";
 			const externalUserId =
 				profileId === "profile_me"
-					? selectedAccount?.externalUserId
+					? verifiedSelf?.externalUserId
 					: provenExternalUserId(incomingRawJson);
 			if (existingLegacyProfile) {
 				// Unproven imports must not erase prior identity evidence or vetoes.
@@ -451,14 +470,12 @@ export function reconcileBackupProfileRows({
 						.prepare("select 1 from profiles where id = ?")
 						.get(canonicalProfileId)),
 			);
-			const canProveSelectedAccount = Boolean(
+			const canFoldSelf = Boolean(
 				profileId === "profile_me" &&
-				selectedAccount?.isDefault &&
+				verifiedSelf &&
 				externalUserId &&
 				/^[0-9]+$/u.test(externalUserId) &&
-				canonicalProfileExists &&
-				profileHandleKey(selectedAccount.username) ===
-					profileHandleKey(incomingHandle),
+				canonicalProfileExists,
 			);
 			savePlan({
 				profileId,
@@ -471,15 +488,18 @@ export function reconcileBackupProfileRows({
 				},
 				incomingHandle,
 				incomingRawJson,
+				...(existingLegacyProfile && canFoldSelf
+					? { existingSelf: existingLegacyProfile }
+					: {}),
 				...(existingLegacyProfile
 					? { existingRawJson: existingLegacyProfile.raw_json }
 					: {}),
 				incomingLastSeenAt: importedLastSeen(profileId, incoming) ?? null,
-				...((canProveSelectedAccount || profileId !== "profile_me") &&
+				...((canFoldSelf || profileId !== "profile_me") &&
 				externalUserId &&
 				canonicalProfileId
 					? {
-							...(canProveSelectedAccount ? { selectedAccount } : {}),
+							...(canFoldSelf ? { verifiedSelf } : {}),
 							externalUserId,
 							canonicalProfileId,
 						}
@@ -528,14 +548,73 @@ export function reconcileBackupProfileRows({
 			(incomingLastSeenAt &&
 				(!currentLastSeenAt || incomingLastSeenAt > currentLastSeenAt)),
 		);
+		const directSelf =
+			discoverSelf && externalUserId === foldOwner
+				? new Set(["profile_me"])
+				: undefined;
+		if (directSelf) {
+			const local = currentProfileRow(db, "profile_me");
+			if (local && !liveProfileStateLastSeenAt(db, "profile_me", local, true))
+				recordProfileSnapshot(
+					db,
+					"profile_me",
+					"identity_merge",
+					new Date(0).toISOString(),
+					local,
+				);
+		}
 		if (!incomingIsNewer && current) {
+			// Profile recency decides which live state wins, independently of
+			// the proven alias translation already applied to incoming rows.
+			if (directSelf) {
+				reconcileCanonicalXProfileIdentity({
+					db,
+					externalUserId,
+					canonicalProfileId: profileId,
+					incomingHandle: current.handle,
+					discoverLegacyProfiles: false,
+					provenLegacyProfileIds: directSelf,
+					preserveCanonicalMutableStateForLegacyProfileIds: directSelf,
+					skipIdentityMergeSnapshotForLegacyProfileIds: directSelf,
+					skipCanonicalSnapshot: true,
+				});
+			}
 			return preserveCurrentProfileState(incoming, current);
 		}
 
+		// Import an archive-local self as a new identity. Canonical discovery
+		// would also rekey matching legacy rows that belong to the destination.
+		if (isForeignProfile?.(profileId)) {
+			const collision = db
+				.prepare(
+					"select 1 from profiles where lower(handle)=lower(?) and id<>?",
+				)
+				.get(incomingHandle, profileId);
+			if (collision)
+				incoming.handle =
+					current?.handle ??
+					allocateReservedProfileHandle(
+						db,
+						profileId,
+						"stub",
+						unavailableHandleKeys,
+					);
+			unavailableHandleKeys.add(profileHandleKey(String(incoming.handle)));
+			return incoming;
+		}
 		const reconciliation = reconcileCanonicalXProfileIdentity({
 			db,
 			externalUserId,
 			canonicalProfileId: profileId,
+			// Preflight authorizes the self alias only. Other destination
+			// profiles with that raw ID may have unrelated local references.
+			discoverLegacyProfiles: false,
+			provenLegacyProfileIds: directSelf ?? organizations?.get(externalUserId),
+			skipIdentityMergeSnapshotForLegacyProfileIds: directSelf,
+			// A selected self has its own fold after all incoming references exist.
+			protectedProfiles: verifiedSelf
+				? new Set(["profile_me"])
+				: protectedProfiles,
 			incomingHandle,
 			canReassignHandleCollision: (collision) =>
 				canReassignBackupProfileHandle(db, incomingLastSeenAt, collision),
@@ -573,12 +652,14 @@ export function reconcileBackupProfileRows({
 export function finalizeBackupProfileRows({
 	db,
 	legacyProfileMergePlans,
+	protectedProfiles,
 }: {
 	db: Database;
 	legacyProfileMergePlans: Iterable<BackupLegacyProfileMergePlan>;
+	protectedProfiles?: ReadonlySet<string>;
 }) {
 	for (const plan of legacyProfileMergePlans) {
-		const { selectedAccount, externalUserId, canonicalProfileId, profileId } =
+		const { verifiedSelf, externalUserId, canonicalProfileId, profileId } =
 			plan;
 		const proven = Boolean(
 			externalUserId &&
@@ -592,12 +673,9 @@ export function finalizeBackupProfileRows({
 					plan.existingRawJson,
 					externalUserId,
 				)) &&
-			(selectedAccount
-				? getProvenSelectedAccountLegacyProfileIds(
-						db,
-						selectedAccount,
-						externalUserId,
-					).has(profileId)
+			(verifiedSelf
+				? profileId === "profile_me" &&
+					verifiedSelf.externalUserId === externalUserId
 				: profileId !== "profile_me" &&
 					provenExternalUserId(plan.incomingRawJson) === externalUserId),
 		);
@@ -622,13 +700,14 @@ export function finalizeBackupProfileRows({
 		const incomingHandle =
 			preserveCanonicalMutableState && current
 				? current.handle
-				: (selectedAccount?.username ?? plan.incomingHandle);
+				: (verifiedSelf?.username ?? plan.incomingHandle);
 		// Each imported alias needs its own recency and identity-veto decision.
 		const reconciliation = reconcileCanonicalXProfileIdentity({
 			db,
 			externalUserId,
 			canonicalProfileId,
 			discoverLegacyProfiles: false,
+			protectedProfiles,
 			skipCanonicalSnapshot: true,
 			canReassignHandleCollision: (collision) =>
 				canReassignBackupProfileHandle(db, plan.incomingLastSeenAt, collision),
@@ -636,9 +715,10 @@ export function finalizeBackupProfileRows({
 			provenLegacyProfileIds: new Set([profileId]),
 			preserveCanonicalMutableStateForLegacyProfileIds:
 				preserveCanonicalMutableState ? new Set([profileId]) : undefined,
-			skipIdentityMergeSnapshotForLegacyProfileIds: plan.incomingLastSeenAt
-				? new Set([profileId])
-				: undefined,
+			skipIdentityMergeSnapshotForLegacyProfileIds:
+				plan.incomingLastSeenAt || verifiedSelf
+					? new Set([profileId])
+					: undefined,
 		});
 		const canonical = currentProfileRow(db, canonicalProfileId);
 		const newerIncomingState =
@@ -668,7 +748,13 @@ export function finalizeBackupProfileRows({
 				canonicalProfileId,
 			);
 			syncProfileBioEntitiesForProfileId(db, canonicalProfileId);
-			if (newerIncomingState && plan.incomingLastSeenAt) {
+			// A rekeyed self snapshot already describes the same state. Replacing
+			// its source and raw data here would change them again on replay.
+			if (
+				newerIncomingState &&
+				plan.incomingLastSeenAt &&
+				!(verifiedSelf && handle === plan.incomingHandle)
+			) {
 				recordProfileSnapshot(
 					db,
 					canonicalProfileId,
@@ -678,7 +764,41 @@ export function finalizeBackupProfileRows({
 			}
 			syncIdentitySearchIndexForProfileIds(db, [canonicalProfileId]);
 		}
+		if (verifiedSelf) {
+			for (const incoming of [plan.existingSelf, plan.incomingProfileRow]) {
+				if (incoming) preserveBackupSelfState(db, externalUserId, incoming);
+			}
+		}
 	}
+}
+
+// The visible state and a raw-only change (such as a pin) must survive
+// independently. Never record a temporary collision handle as history.
+export function preserveBackupSelfState(
+	db: Database,
+	externalUserId: string,
+	incoming: Record<string, unknown>,
+) {
+	const id = `profile_user_${externalUserId}`;
+	const live = currentProfileRow(db, id);
+	if (!live || liveProfileStateLastSeenAt(db, id, incoming, true)) return;
+	if (
+		profileSnapshotStateKey(live) === profileSnapshotStateKey(incoming) &&
+		repairRawIdentity(live.raw_json, externalUserId, live.handle) ===
+			repairRawIdentity(
+				String(incoming.raw_json ?? "{}"),
+				externalUserId,
+				live.handle,
+			)
+	)
+		return;
+	recordProfileSnapshot(
+		db,
+		id,
+		"identity_merge",
+		new Date(0).toISOString(),
+		incoming,
+	);
 }
 
 function repairRawIdentity(
@@ -1044,12 +1164,6 @@ function mergeProfileReferences(
 			oldProfileId,
 		);
 	}
-	db.prepare(
-		"update follow_events set external_user_id = ? where profile_id = ?",
-	).run(externalUserId, newProfileId);
-	db.prepare(
-		"update x_lists set owner_external_user_id = ? where owner_profile_id = ?",
-	).run(externalUserId, newProfileId);
 
 	for (const table of ["blocks", "mutes"] as const) {
 		db.prepare(`
@@ -1166,6 +1280,7 @@ export function reconcileCanonicalXProfileIdentity({
 	externalUserId,
 	canonicalProfileId,
 	incomingHandle,
+	protectedProfiles,
 	provenLegacyProfileIds = new Set<string>(),
 	discoverLegacyProfiles = true,
 	skipCanonicalSnapshot = false,
@@ -1177,6 +1292,7 @@ export function reconcileCanonicalXProfileIdentity({
 	externalUserId: string;
 	canonicalProfileId: string;
 	incomingHandle: string;
+	protectedProfiles?: ReadonlySet<string>;
 	provenLegacyProfileIds?: ReadonlySet<string>;
 	discoverLegacyProfiles?: boolean;
 	skipCanonicalSnapshot?: boolean;
@@ -1216,6 +1332,7 @@ export function reconcileCanonicalXProfileIdentity({
 	observeProfileIdentityCandidateCountForTests?.(profiles.length);
 	const provenLegacyIds = profiles
 		.filter((profile) => {
+			if (protectedProfiles?.has(profile.id)) return false;
 			if (profile.id === canonicalProfileId) return false;
 			const canonicalId = canonicalExternalUserId(profile.id);
 			if (canonicalId) return false;
@@ -1246,7 +1363,14 @@ export function reconcileCanonicalXProfileIdentity({
 			affectedSubjects.add(subjectId);
 		}
 	}
-	normalizeCanonicalProfileExternalIds(db, canonicalProfileId, externalUserId);
+	// A foreign import can consolidate its incoming contact keys, but
+	// must not backfill IDs on unrelated local Lists and follow records.
+	if (!protectedProfiles?.has("profile_me"))
+		normalizeCanonicalProfileExternalIds(
+			db,
+			canonicalProfileId,
+			externalUserId,
+		);
 
 	const canonical = db
 		.prepare("select raw_json, handle from profiles where id = ?")
@@ -1273,6 +1397,7 @@ export function reconcileCanonicalXProfileIdentity({
 	const blockedHandleProfileIds: string[] = [];
 	for (const collision of collisions) {
 		if (
+			protectedProfiles?.has(collision.id) ||
 			(collision.id === "profile_me" &&
 				(profileRawIdentityVetoesExternalUserId(
 					collision.raw_json,

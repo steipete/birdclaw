@@ -129,9 +129,13 @@ birdclaw backup import ~/Projects/birdclaw-store --json
 
 Validates the backup first (unless `--no-validate`), then merge-imports rows into local SQLite. Local-only rows are preserved by default.
 
-**Keep backups from different X accounts in separate archives.** In older backups, `profile_me` is local to the exporting archive. A merge can silently attach another account’s tweets to the local owner, even if the handles differ ([#283](https://github.com/steipete/birdclaw/issues/283)). If you already merged archives, [check tweet authors](#check-tweet-authors) before syncing again.
+A legacy `profile_me` key belongs to one archive. Before writing, merge resolves that key using numeric X IDs recorded in the backup’s profile, account records and manifest. A changed handle or the account that collected a tweet cannot prove its author. New exports include `selfUserId` in the schema 8 manifest when the ID is known.
 
-Merge-import folds legacy profile rows with proven numeric X identities into their canonical profiles after importing all references. Current canonical handles and mutable state are preserved unless matching imported profile snapshots establish a newer state; unproven legacy rows with distinct keys receive reserved handles when necessary to avoid collisions.
+For another owner, Birdclaw translates incoming self references to `profile_user_<id>` and keeps the local self profile intact. Account keys such as `primary` are local too. Likes, bookmarks, Lists and DMs follow their mapped account, with explicit numeric owners preserved. Existing same-owner merges can still consolidate the local self when its numeric profile arrives.
+
+**Merging a backup without a provable self owner into a populated archive is refused.** Re-export with a current Birdclaw version that has the account’s X ID, or keep the archives separate. An empty archive can accept an unidentified legacy self. Conflicting identity evidence can still stop the import.
+
+This change prevents new mix-ups. It leaves existing attributions alone. For archives merged with earlier versions, [check tweet authors](#check-tweet-authors) before syncing again ([#283](https://github.com/steipete/birdclaw/issues/283)).
 
 `--restore` restores exactly from backup and **deletes local portable rows first**. Use it when you want a known-clean state from the backup, e.g. on a new machine. The older `--replace` spelling remains as a deprecated alias.
 

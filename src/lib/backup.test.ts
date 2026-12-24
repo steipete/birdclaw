@@ -1490,14 +1490,27 @@ describe("text backup", () => {
 					handle: "legacy_friend",
 					rawJson: existingRawJson,
 				});
-			expect(await importBackup({ repoPath, db })).toMatchObject({ ok: true });
-			expect(await importBackup({ repoPath, db })).toMatchObject({ ok: true });
+			const before = getBackupDatabaseFingerprint(db);
+			const merge = () =>
+				importBackup({ repoPath, db }).then(
+					(result) => result.ok,
+					(error: Error) => error.message,
+				);
+			const rejected = expect.stringMatching(/unproven shared legacy/);
+			const reserved = expect.stringMatching(/^birdclaw_stale_/u);
+			const outcome = existingRawJson ? rejected : true;
+			expect(await merge()).toEqual(outcome);
+			const first = getBackupDatabaseFingerprint(db);
+			expect(await merge()).toEqual(outcome);
+			expect(getBackupDatabaseFingerprint(db)).toEqual(
+				existingRawJson ? before : first,
+			);
 			expect(
 				db.prepare("select id, handle from profiles order by id").all(),
 			).toEqual([
 				{
 					id: "profile_friend",
-					handle: expect.stringMatching(/^birdclaw_stale_/u),
+					handle: existingRawJson ? "legacy_friend" : reserved,
 				},
 				{ id: "profile_user_4242", handle: "friend" },
 			]);
@@ -1536,8 +1549,13 @@ describe("text backup", () => {
 				handle: "friend",
 				rawJson: '{"id":"4242"}',
 			});
-			await importBackup({ repoPath: unprovenRepo, db });
-			await importBackup({ repoPath: provenRepo, db });
+			const before = getBackupDatabaseFingerprint(db);
+			for (const repoPath of [unprovenRepo, provenRepo]) {
+				await expect(importBackup({ repoPath, db })).rejects.toThrow(
+					/unproven shared legacy/,
+				);
+				expect(getBackupDatabaseFingerprint(db)).toEqual(before);
+			}
 			expect(db.prepare("select id from profiles order by id").all()).toEqual([
 				{ id: "profile_friend" },
 				{ id: "profile_user_4242" },
@@ -2066,7 +2084,7 @@ describe("text backup", () => {
 			rawJson: "{}",
 		},
 	])(
-		"keeps unproven legacy profile_me separate for $name",
+		"checks the numeric self owner independently of the handle for $name",
 		async ({ accountHandle, rawJson }) => {
 			switchHome("birdclaw-backup-unproven-legacy-source-");
 			const sourceDb = getNativeDb({ seedDemoData: false });
@@ -2100,9 +2118,13 @@ describe("text backup", () => {
 				rawJson: '{"id":"25401953"}',
 			});
 
-			const imported = await importBackup({ repoPath, db: destinationDb });
-
-			expect(imported.ok).toBe(true);
+			const result = await importBackup({ repoPath, db: destinationDb }).then(
+				() => "merged",
+				(error: Error) => error.message,
+			);
+			expect(result).toContain(
+				rawJson === "{}" ? "merged" : "disagrees about the numeric X ID",
+			);
 			expect(
 				destinationDb
 					.prepare(
@@ -2110,10 +2132,6 @@ describe("text backup", () => {
 					)
 					.all(),
 			).toEqual([
-				expect.objectContaining({
-					id: "profile_me",
-					handle: expect.stringMatching(/^birdclaw_stale_/u),
-				}),
 				{
 					id: "profile_user_25401953",
 					handle: "selected_owner",
@@ -2431,7 +2449,8 @@ describe("text backup", () => {
 				'2025-01-02T08:00:00.000Z', 'tweet_2025'
 			);
 			update tweets
-			set deleted_at = '2026-07-18T12:00:00.000Z',
+			set author_profile_id = 'profile_me',
+				deleted_at = '2026-07-18T12:00:00.000Z',
 				deletion_source = 'twitter_archive',
 				deletion_reason = 'explicit_deleted_tweet_record',
 				media_json = '[{"media_key":"media-1","type":"photo"}]'
@@ -2466,6 +2485,16 @@ describe("text backup", () => {
 
 		switchHome("birdclaw-backup-tombstone-dst-");
 		const db = getNativeDb({ seedDemoData: false });
+		insertTestAccount(db, {
+			id: "acct_primary",
+			handle: "@steipete",
+			externalUserId: "25401953",
+		});
+		insertTestProfile(db, {
+			id: "profile_me",
+			handle: "steipete",
+			rawJson: '{"id":"25401953"}',
+		});
 		insertTestTweet(db, {
 			id: "tweet_2025",
 			authorProfileId: "profile_me",
@@ -2615,7 +2644,12 @@ describe("text backup", () => {
 
 		expect(second.imported).toBe(true);
 		expect(second.importResult?.validation?.ok).toBe(true);
-		expect(second.exportResult.git?.committed).toBe(false);
+		// The first merge into an empty archive normalizes the legacy self.
+		expect(second.exportResult.git?.committed).toBe(true);
+		expect(
+			(await syncBackup({ repoPath: secondRepoPath, remote: remotePath }))
+				.exportResult.git?.committed,
+		).toBe(false);
 		expect(second.exportResult.manifest.counts).toMatchObject({
 			accounts: 1,
 			profiles: 2,
@@ -2653,7 +2687,7 @@ describe("text backup", () => {
 				["--git-dir", remotePath, "rev-list", "--count", "refs/heads/main"],
 				{ encoding: "utf8" },
 			).trim(),
-		).toBe("1");
+		).toBe("2");
 		expect(
 			execFileSync(
 				"git",
@@ -2714,11 +2748,11 @@ describe("text backup", () => {
 		const repoPath = makeTempDir("birdclaw-adopt-retry-repo-");
 		await exportBackup({ repoPath });
 		const before = snapshotTree(repoPath);
-		getNativeDb({ seedDemoData: false })
-			.prepare(
-				"update profiles set bio = 'retry generation' where id = 'profile_friend'",
-			)
-			.run();
+		insertTestTweet(getNativeDb({ seedDemoData: false }), {
+			id: "retry-generation",
+			authorProfileId: "profile_me",
+			text: "retry generation",
+		});
 		__test__.setBeforeStagedValidation(() => {
 			throw new Error("synthetic promoted validation failure");
 		});
@@ -4800,7 +4834,7 @@ describe("text backup", () => {
 			syncBackup({ repoPath: freshPath, remote: remotePath }),
 		).resolves.toMatchObject({ ok: true });
 		expect(
-			execFileSync("git", ["-C", freshPath, "rev-parse", "HEAD"], {
+			execFileSync("git", ["-C", freshPath, "rev-parse", "HEAD^"], {
 				encoding: "utf8",
 			}).trim(),
 		).toBe(validHead);
