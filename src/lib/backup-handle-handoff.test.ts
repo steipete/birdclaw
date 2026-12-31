@@ -12,6 +12,7 @@ import {
 	importBackup,
 } from "./backup";
 import { syncIdentitySearchIndexForProfileIds } from "./identity-search-index";
+import { syncProfileBioEntitiesForProfileId } from "./profile-bio-entities";
 import { recordProfileSnapshot } from "./profile-history";
 import type { Database } from "./sqlite";
 
@@ -43,6 +44,14 @@ async function handoff(seed?: (db: Database) => void) {
 	insertTestTweet(db, { id: "local-only", authorProfileId: "profile_user_1" });
 	syncIdentitySearchIndexForProfileIds(db, ["profile_user_1"]);
 	return { db, repoPath };
+}
+
+async function expectRollback(db: Database, repoPath: string) {
+	const before = getBackupDatabaseFingerprint(db);
+	await expect(importBackup({ db, repoPath })).rejects.toThrow(
+		/Nothing was changed/,
+	);
+	expect(getBackupDatabaseFingerprint(db)).toEqual(before);
 }
 
 it("resolves a dated handoff without letting an earlier prepared row reclaim the handle", async () => {
@@ -195,11 +204,7 @@ it("leaves a shared conversation under its original account and direction after 
 		messages(remote, "remote", "42", "inbound"),
 	);
 	messages(db, "local", "33", "outbound");
-	const before = getBackupDatabaseFingerprint(db);
-	await expect(importBackup({ db, repoPath })).rejects.toThrow(
-		/Nothing was changed/,
-	);
-	expect(getBackupDatabaseFingerprint(db)).toEqual(before);
+	await expectRollback(db, repoPath);
 	expect(
 		db
 			.prepare(
@@ -234,11 +239,7 @@ it.each(["contradictory raw ID", "undated alias", "conflicting follow ID"])(
 			db.exec(
 				"insert into follow_edges values('local','following','profile_user_3','99','test',1,'2025','2025',null,'2025')",
 			);
-		const before = getBackupDatabaseFingerprint(db);
-		await expect(importBackup({ db, repoPath })).rejects.toThrow(
-			/Nothing was changed/,
-		);
-		expect(getBackupDatabaseFingerprint(db)).toEqual(before);
+		await expectRollback(db, repoPath);
 		expect(
 			db
 				.prepare(
@@ -341,6 +342,9 @@ it("never rewrites local-only references during replay of a rejected handle clai
 	const { db, repoPath } = await handoff((remote) => {
 		profile(remote, 3, "protected", newer);
 	});
+	// The rejected state is already in local history more recently than in the backup.
+	profile(db, 3, "protected", "2026-09-01T00:00:00.000Z");
+	db.exec("delete from profiles where id='profile_user_3'");
 	profile(db, 3, "current", older);
 	profile(db, 4, "protected", "2026-12-01T00:00:00.000Z");
 	insertTestProfile(db, {
@@ -383,3 +387,297 @@ it("handles a separate dated alias with a bio", async () => {
 	expect(history()).toEqual(returned);
 	expect(second.fingerprint).toEqual(first.fingerprint);
 });
+
+it.each(["follow", "snapshot", "newer local alias", "unproven alias"])(
+	"keeps the original DM and both identity sources intact for %s conflicts",
+	async (conflict) => {
+		function friend(db: Database, remote: boolean) {
+			insertTestAccount(db, {
+				id: "primary",
+				handle: "@owner",
+				externalUserId: "88",
+			});
+			insertTestProfile(db, {
+				id: "friend",
+				handle: remote ? "remote" : "local",
+				rawJson: !remote && conflict === "unproven alias" ? "{}" : '{"id":"3"}',
+			});
+			recordProfileSnapshot(
+				db,
+				"friend",
+				"test",
+				remote
+					? newer
+					: conflict === "newer local alias"
+						? "2026-11-01T00:00:00.000Z"
+						: older,
+			);
+			if (conflict === "follow")
+				db.prepare(
+					"insert into follow_edges values('primary','following','friend',?,'test',1,'2025','2025',null,'2025')",
+				).run(remote ? "3" : "99");
+			if (conflict === "snapshot" && !remote)
+				db.exec(
+					`update profile_snapshots set raw_json='{"id":"99"}' where profile_id='friend'`,
+				);
+		}
+		const { db, repoPath } = await handoff((remote) => friend(remote, true));
+		friend(db, false);
+		db.exec(`insert into dm_conversations(id,account_id,participant_profile_id,title,last_message_at)
+			values('chat','primary','friend','Chat','2026-01-01');
+			insert into dm_messages(id,conversation_id,sender_profile_id,text,created_at,direction)
+			values('local-only','chat','friend','Hi','2026-01-01','inbound')`);
+		await expectRollback(db, repoPath);
+		expect(
+			db.prepare("select sender_profile_id from dm_messages").get(),
+		).toEqual({ sender_profile_id: "friend" });
+	},
+);
+
+it.each(["local", "incoming"])(
+	"rejects the %s snapshot dated by a different user",
+	async (side) => {
+		function poison(db: Database) {
+			db.exec(
+				`update profile_snapshots set raw_json='{"id":"99"}' where handle='taken'`,
+			);
+		}
+		const { db, repoPath } = await handoff((remote) => {
+			if (side === "incoming") poison(remote);
+		});
+		if (side === "local") poison(db);
+		await expectRollback(db, repoPath);
+		expect(
+			db.prepare("select id from profiles where handle='taken'").get(),
+		).toEqual({ id: "profile_user_1" });
+	},
+);
+
+it("compares the instants of snapshot dates with different fractional precision", async () => {
+	const { db, repoPath } = await handoff((remote) =>
+		profile(remote, 3, "held", "2026-11-01T00:00:00.500Z"),
+	);
+	profile(db, 4, "held", "2026-11-01T00:00:00Z");
+	const first = await importBackup({ db, repoPath });
+	expect(
+		db.prepare("select id from profiles where handle='held'").get(),
+	).toEqual({ id: "profile_user_3" });
+	expect((await importBackup({ db, repoPath })).fingerprint).toEqual(
+		first.fingerprint,
+	);
+});
+
+it("keeps a rejected bio searchable as history only, including after replay", async () => {
+	function bio(db: Database, handle: string, date: string) {
+		profile(db, 3, handle);
+		db.prepare("update profiles set bio=? where id='profile_user_3'").run(
+			"At @" + handle,
+		);
+		recordProfileSnapshot(db, "profile_user_3", "test", date);
+		syncProfileBioEntitiesForProfileId(db, "profile_user_3");
+		db.prepare(
+			"update profile_bio_entities set first_seen_at=?,last_seen_at=?",
+		).run(date, date);
+	}
+	const { db, repoPath } = await handoff((remote) =>
+		bio(remote, "blocked", newer),
+	);
+	bio(db, "current", older);
+	profile(db, 4, "blocked", "2026-11-01T00:00:00.000Z");
+	const first = await importBackup({ db, repoPath });
+	const current = () =>
+		db
+			.prepare(
+				"select value from identity_search_index where profile_id='profile_user_3' and kind='bio_handle'",
+			)
+			.all();
+	expect(current()).toEqual([{ value: "@current" }]);
+	expect(
+		db
+			.prepare(
+				"select is_active from profile_bio_entities where profile_id='profile_user_3' and value='@blocked'",
+			)
+			.get(),
+	).toEqual({ is_active: 0 });
+	expect((await importBackup({ db, repoPath })).fingerprint).toEqual(
+		first.fingerprint,
+	);
+	expect(current()).toEqual([{ value: "@current" }]);
+});
+
+it.each(["birdclaw_stub_1", "user_1", "birdclaw_stale_1"])(
+	"still enriches a blocked %s and rekeys a proven alias on a successful first pass",
+	async (stub) => {
+		const h = home();
+		const repoPath = h.makeTempDir();
+		profile(h.db, 1, "claimed");
+		await exportBackup({ db: h.db, repoPath });
+		const db = h.switchHome().db;
+		insertTestProfile(db, {
+			id: "profile_user_1",
+			handle: stub,
+			displayName: stub,
+			bio: "",
+		});
+		profile(db, 2, "claimed", newer);
+		insertTestProfile(db, {
+			id: "alias",
+			handle: "old",
+			rawJson: '{"id":"1"}',
+		});
+		insertTestTweet(db, { id: "local", authorProfileId: "alias" });
+		await importBackup({ db, repoPath });
+		expect(
+			db
+				.prepare(
+					"select handle,display_name,bio from profiles where id='profile_user_1'",
+				)
+				.get(),
+		).toEqual({
+			handle: stub,
+			display_name: "Name for claimed",
+			bio: "Bio for claimed",
+		});
+		expect(
+			db.prepare("select author_profile_id from tweets where id='local'").get(),
+		).toEqual({ author_profile_id: "profile_user_1" });
+	},
+);
+
+it.each(["ordinary merge", "retry"])(
+	"deactivates the older alias bio during %s",
+	async (mode) => {
+		function alias(db: Database) {
+			insertTestProfile(db, {
+				id: "friend",
+				handle: "past",
+				rawJson: '{"id":"3"}',
+				bio: "Works at @oldorg",
+			});
+			recordProfileSnapshot(db, "friend", "test", older);
+			syncProfileBioEntitiesForProfileId(db, "friend");
+		}
+		async function ordinary() {
+			const h = home();
+			const repoPath = h.makeTempDir();
+			alias(h.db);
+			await exportBackup({ db: h.db, repoPath });
+			return { db: h.switchHome().db, repoPath };
+		}
+		const { db, repoPath } =
+			mode === "retry" ? await handoff(alias) : await ordinary();
+		insertTestProfile(db, {
+			id: "profile_user_3",
+			handle: "present",
+			rawJson: '{"id":"3"}',
+			bio: "Works at @neworg",
+		});
+		recordProfileSnapshot(db, "profile_user_3", "test", newer);
+		syncProfileBioEntitiesForProfileId(db, "profile_user_3");
+		await importBackup({ db, repoPath });
+		const active = () =>
+			db
+				.prepare(
+					"select value from identity_search_index where profile_id='profile_user_3' and kind='bio_handle'",
+				)
+				.all();
+		expect(active()).toEqual([{ value: "@neworg" }]);
+		await importBackup({ db, repoPath });
+		expect(active()).toEqual([{ value: "@neworg" }]);
+	},
+);
+
+it("does not treat an earlier local observation as a previous import", async () => {
+	const h = home();
+	const repoPath = h.makeTempDir();
+	profile(h.db, 3, "claimed", newer);
+	await exportBackup({ db: h.db, repoPath });
+	const db = h.switchHome().db;
+	profile(db, 3, "claimed", newer);
+	db.exec("delete from profiles where id='profile_user_3'");
+	profile(db, 3, "current", older);
+	profile(db, 4, "claimed", "2026-11-01T00:00:00.000Z");
+	insertTestProfile(db, {
+		id: "alias",
+		handle: "elsewhere",
+		rawJson: '{"id":"3"}',
+	});
+	insertTestTweet(db, { id: "alias-tweet", authorProfileId: "alias" });
+	await importBackup({ db, repoPath });
+	expect(
+		db
+			.prepare("select author_profile_id from tweets where id='alias-tweet'")
+			.get(),
+	).toEqual({ author_profile_id: "profile_user_3" });
+});
+
+it("preserves local edits after a retry and still imports missing rows from the same archive", async () => {
+	const { db, repoPath } = await handoff((remote) =>
+		insertTestTweet(remote, {
+			id: "remote-only",
+			authorProfileId: "profile_user_2",
+		}),
+	);
+	await importBackup({ db, repoPath });
+	db.exec(
+		"delete from tweets where id='remote-only'; update profiles set bio='Newer local bio' where id='profile_user_2'",
+	);
+	recordProfileSnapshot(
+		db,
+		"profile_user_2",
+		"test",
+		"2026-12-01T00:00:00.000Z",
+	);
+	await importBackup({ db, repoPath });
+	expect(
+		db.prepare("select bio from profiles where id='profile_user_2'").get(),
+	).toEqual({ bio: "Newer local bio" });
+	expect(
+		db
+			.prepare("select author_profile_id from tweets where id='remote-only'")
+			.get(),
+	).toEqual({ author_profile_id: "profile_user_2" });
+});
+
+it.each(["account", "tweet", "List"])(
+	"rolls back before overwriting a shared %s key with different ownership",
+	async (kind) => {
+		function add(db: Database, incoming: boolean) {
+			const owner = incoming ? "2" : "1";
+			if (kind === "account") {
+				insertTestAccount(db, {
+					id: "primary",
+					handle: "@same",
+					externalUserId: "33",
+				});
+				if (!incoming) db.exec("update accounts set external_user_id=null");
+				insertTestProfile(db, {
+					id: "profile_me",
+					handle: "same",
+					rawJson: '{"id":"33"}',
+				});
+			} else if (kind === "tweet") {
+				insertTestTweet(db, {
+					id: "shared",
+					authorProfileId: "profile_user_" + owner,
+				});
+			} else {
+				db.prepare(`insert into x_lists(account_id,list_id,name,owner_profile_id,owner_external_user_id,source,lists_synced_at,updated_at)
+					values('primary','shared','List',?,?,'test','2026','2026')`).run(
+					"profile_user_" + owner,
+					owner,
+				);
+			}
+		}
+		const { db, repoPath } = await handoff((remote) => add(remote, true));
+		add(db, false);
+		await expectRollback(db, repoPath);
+		expect(
+			db
+				.prepare(
+					"select 1 from sync_cache where cache_key='backup:handle-handoff:v1'",
+				)
+				.get(),
+		).toBeUndefined();
+	},
+);

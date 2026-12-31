@@ -173,6 +173,7 @@ function getProfileRecord(
 export function syncProfileBioEntitiesForProfileId(
 	db: Database,
 	profileId: string,
+	{ preserveLastSeen = false }: { preserveLastSeen?: boolean } = {},
 ) {
 	const profile = getProfileRecord(db, profileId);
 	if (!profile) {
@@ -191,7 +192,7 @@ export function syncProfileBioEntitiesForProfileId(
     on conflict(profile_id, kind, value) do update set
       source = excluded.source,
       is_active = 1,
-      last_seen_at = excluded.last_seen_at,
+      last_seen_at = ${preserveLastSeen ? "profile_bio_entities.last_seen_at" : "excluded.last_seen_at"},
       raw_json = excluded.raw_json
     `,
 	);
@@ -220,13 +221,18 @@ export function syncProfileBioEntitiesForProfileId(
 	const deactivate = db.prepare(
 		`
     update profile_bio_entities
-    set is_active = 0, last_seen_at = ?
+    set is_active = 0, last_seen_at = coalesce(?, last_seen_at)
     where profile_id = ? and kind = ? and value = ?
     `,
 	);
 	for (const row of existingRows) {
 		if (!seen.has(`${row.kind}:${row.value}`)) {
-			deactivate.run(now, profileId, row.kind, row.value);
+			deactivate.run(
+				preserveLastSeen ? null : now,
+				profileId,
+				row.kind,
+				row.value,
+			);
 		}
 	}
 

@@ -3,6 +3,12 @@ import { recordProfileSnapshot } from "./profile-history";
 import { profileHandleKey } from "./profile-row";
 import type { Database } from "./sqlite";
 
+// Present only after a failed merge or on replay of the same generation.
+export interface BackupHandoff {
+	scratch: Database;
+	collision?: Error;
+}
+
 // A failed merge may have protected local messages from a second account.
 // Compare the account keys *after* BackupSource has translated incoming IDs.
 export function checkHandoffReferences(
@@ -10,16 +16,51 @@ export function checkHandoffReferences(
 	read: (name: string) => Iterable<Row>,
 	collision: Error,
 ) {
-	for (const [name, columns] of [
-		["accounts", ["external_user_id"]],
-		["dm_conversations", ["account_id", "participant_profile_id"]],
-		["dm_messages", ["conversation_id", "sender_profile_id", "direction"]],
+	for (const [name, keys, columns] of [
+		["accounts", ["id"], ["external_user_id"]],
+		["dm_conversations", ["id"], ["account_id", "participant_profile_id"]],
+		[
+			"dm_messages",
+			["id"],
+			["conversation_id", "sender_profile_id", "direction"],
+		],
+		["tweets", ["id"], ["author_profile_id"]],
+		["follow_snapshots", ["id"], ["account_id", "direction"]],
+		[
+			"follow_snapshot_members",
+			["snapshot_id", "profile_id"],
+			["external_user_id"],
+		],
+		[
+			"follow_edges",
+			["account_id", "direction", "profile_id"],
+			["external_user_id"],
+		],
+		[
+			"follow_events",
+			["id"],
+			["account_id", "profile_id", "external_user_id", "direction"],
+		],
+		[
+			"x_lists",
+			["account_id", "list_id"],
+			["owner_profile_id", "owner_external_user_id"],
+		],
+		[
+			"x_list_members",
+			["account_id", "list_id", "profile_id"],
+			["external_user_id"],
+		],
 	] as const) {
+		// Compare before any upsert. Afterwards the incoming reference can
+		// already have overwritten the only evidence of a different owner.
 		const changed = db.prepare(
-			`select 1 from ${name} where id=? and (${columns.map((key) => `${key} is not ?`).join(" or ")})`,
+			`select 1 from ${name} where ${keys.map((key) => key + "=?").join(" and ")}
+			 and (${columns.map((key) => `${key} is not ?`).join(" or ")})`,
 		);
+		const fields = [...keys, ...columns];
 		for (const row of read(name)) {
-			if (changed.get(row.id, ...columns.map((key) => row[key] ?? null)))
+			if (changed.get(...fields.map((key) => row[key] ?? null)))
 				throw collision;
 		}
 	}

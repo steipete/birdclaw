@@ -2,7 +2,11 @@ import type { Database } from "./sqlite";
 import type { BackupImportMode, BackupManifest } from "./backup";
 import { type BackupSource, rememberBackupOwner } from "./backup-identity";
 import { inputRows } from "./backup-input";
-import { checkHandoffReferences } from "./backup-handle-handoffs";
+import { readSyncCache, writeSyncCache, deleteSyncCache } from "./sync-cache";
+import {
+	checkHandoffReferences,
+	type BackupHandoff,
+} from "./backup-handle-handoffs";
 import {
 	BACKUP_TABLE_CODECS,
 	adaptLegacyTweetState,
@@ -108,6 +112,10 @@ function reconcileRevisions(db: Database, scratch: Database) {
 	}
 }
 
+// A snapshot already present locally cannot prove a previous retry. Keep
+// one local receipt, independent of sync's applied-file and push state.
+const handoffKey = "backup:handle-handoff:v1";
+
 export function mergeBackupRows(
 	db: Database,
 	scratch: Database,
@@ -116,14 +124,20 @@ export function mergeBackupRows(
 	repoPath: string,
 	source: BackupSource,
 ) {
-	const apply = (collision?: Error) =>
-		applyBackupRows(db, scratch, manifest, mode, repoPath, source, collision);
-	if (mode !== "merge" || manifest.schemaVersion !== 8) return apply();
+	if (mode !== "merge" || manifest.schemaVersion !== 8)
+		return applyBackupRows(db, scratch, manifest, mode, repoPath, source);
+
+	const generation = JSON.stringify([manifest.backupHash, manifest.selfUserId]);
+	const previous = readSyncCache<string>(handoffKey, db)?.value;
+	const replay = previous === generation ? { scratch } : undefined;
+	// A receipt never skips any table or authorizes an ownership change.
+	const apply = (handoff?: BackupHandoff) =>
+		applyBackupRows(db, scratch, manifest, mode, repoPath, source, handoff);
 
 	// Keep the writer lock and the original staged input. Both databases
 	// must roll back, including the scratch tables built while merging.
 	try {
-		db.transaction(scratch.transaction(() => apply()))();
+		db.transaction(scratch.transaction(() => apply(replay)))();
 	} catch (error) {
 		if (
 			!(error instanceof Error) ||
@@ -132,8 +146,11 @@ export function mergeBackupRows(
 			error.message !== "UNIQUE constraint failed: profiles.handle"
 		)
 			throw error;
-		apply(error);
+		apply({ scratch, collision: error });
+		if (!replay) writeSyncCache(handoffKey, generation, db);
+		return;
 	}
+	if (previous && !replay) deleteSyncCache(handoffKey, db);
 }
 
 function applyBackupRows(
@@ -143,7 +160,7 @@ function applyBackupRows(
 	mode: BackupImportMode,
 	repoPath: string,
 	source: BackupSource,
-	collision?: Error,
+	handoff?: BackupHandoff,
 ) {
 	const version = manifest.schemaVersion;
 	const repository = getImportRepository(db);
@@ -155,7 +172,7 @@ function applyBackupRows(
 		mode === "merge" ? source.prepare(db, manifest, repoPath) : undefined;
 	const read = (table: string) =>
 		inputRows(scratch, table, translation?.translate);
-	if (collision) checkHandoffReferences(db, read, collision);
+	if (handoff?.collision) checkHandoffReferences(db, read, handoff.collision);
 	if (version < 2) migrateLegacyTweets(scratch);
 	scratch.exec(`
 		create table revisions(root text, id text, rank integer, seen text);
@@ -179,7 +196,7 @@ function applyBackupRows(
 				db,
 				scratch,
 				foreignSelf: translation?.foreignSelf,
-				collision,
+				handoff,
 				profileRows: () => read("profiles"),
 				profileSnapshotRows: read("profile_snapshots"),
 				selectedAccount: db.prepare("select 1 from accounts limit 1").get()
@@ -234,7 +251,7 @@ function applyBackupRows(
 		finalizeBackupProfileRows({
 			db,
 			legacyProfileMergePlans: plans,
-			handoffs: collision ? { scratch, collision } : undefined,
+			handoff,
 			foreignSelf: translation?.foreignSelf,
 		});
 	reconcileRevisions(db, scratch);
