@@ -269,8 +269,7 @@ function observationTime(value: string, handoff?: BackupHandoff) {
 	if (!handoff) return value;
 	const time = Date.parse(value);
 	if (Number.isFinite(time)) return new Date(time).toISOString();
-	if (handoff.collision) throw handoff.collision;
-	return value;
+	throw handoff.error;
 }
 
 function liveProfileStateLastSeenAt(
@@ -314,11 +313,11 @@ function liveProfileStateLastSeenAt(
 	for (const match of matches) {
 		if (match.last_seen_at === null) continue;
 		if (
-			handoff?.collision &&
+			handoff &&
 			user &&
 			profileRawIdentityVetoesExternalUserId(match.raw_json, user)
 		)
-			throw handoff.collision;
+			throw handoff.error;
 		const seen = observationTime(match.last_seen_at, handoff);
 		if (!latest || seen > latest) latest = seen;
 	}
@@ -330,7 +329,7 @@ function indexImportedProfileSnapshotRecency(
 	rows: Iterable<Record<string, unknown>>,
 	handoff?: BackupHandoff,
 ) {
-	const collision = handoff?.collision;
+	const collision = handoff?.error;
 	if (collision)
 		scratch.exec(
 			"create table alias_history (profile text, raw text); create index alias_profile on alias_history(profile)",
@@ -434,7 +433,7 @@ export function reconcileBackupProfileRows({
 	foreignSelf?: string;
 	selectedAccount?: SelectedAccountIdentity;
 }) {
-	const collision = handoff?.collision;
+	const collision = handoff?.error;
 	const importedLastSeen = indexImportedProfileSnapshotRecency(
 		scratch,
 		profileSnapshotRows,
@@ -454,6 +453,18 @@ export function reconcileBackupProfileRows({
 		if (typeof row.handle === "string" && typeof row.id === "string")
 			owner.run(profileHandleKey(row.handle), row.id);
 	}
+	if (handoff && !handoff.retry) {
+		// Match the retry's handle normalization (including @ and whitespace)
+		// against the complete destination before alias discovery can change it.
+		scratch.exec("create table blocked(id text primary key) without rowid");
+		const block = scratch.prepare(
+			"insert or ignore into blocked select id from owners where handle=? and id<>?",
+		);
+		for (const row of db
+			.prepare("select id,handle from profiles")
+			.iterate() as Iterable<Pick<ProfileRow, "id" | "handle">>)
+			block.run(profileHandleKey(row.handle), row.id);
+	}
 	const unavailableHandleKeys = {
 		has: (handle: string) =>
 			Boolean(
@@ -466,17 +477,17 @@ export function reconcileBackupProfileRows({
 		add: (handle: string) =>
 			scratch.prepare("insert or ignore into reserved values(?)").run(handle),
 	};
-	if (collision) {
+	if (handoff?.retry) {
 		matchBackupHandles({
 			db,
 			scratch,
 			rows: profileRows(),
-			collision,
+			collision: handoff.error,
 			rank(id, row, incoming) {
 				const user = canonicalExternalUserId(id);
 				if (!user) return;
 				if (profileRawIdentityVetoesExternalUserId(String(row.raw_json), user))
-					throw collision;
+					throw handoff.error;
 				if (incoming) return importedLastSeen(id, row) ?? "";
 				// As in normal reconciliation, a local undated placeholder
 				// yields even to an undated incoming alternative.
@@ -507,11 +518,11 @@ export function reconcileBackupProfileRows({
 		const incomingHandle =
 			typeof incoming.handle === "string" ? incoming.handle : "";
 		const canonicalUserId = canonicalExternalUserId(profileId);
-		if (collision && canonicalUserId) {
+		if (handoff?.retry && canonicalUserId) {
 			const match = scratch
 				.prepare("select payload from matched where id=?")
 				.get(profileId) as { payload: string } | undefined;
-			if (!match) throw collision;
+			if (!match) throw handoff.error;
 			const state = JSON.parse(match.payload) as PortableProfileRow;
 			return { ...state, created_at: incoming.created_at };
 		}
@@ -523,6 +534,20 @@ export function reconcileBackupProfileRows({
 				profileId === "profile_me"
 					? selectedAccount?.externalUserId
 					: provenExternalUserId(incomingRawJson);
+			if (
+				handoff &&
+				!handoff.retry &&
+				existingLegacyProfile &&
+				profileId !== "profile_me" &&
+				existingLegacyProfile.handle === incomingHandle &&
+				getProfileRawIdentityEvidence(incomingRawJson).kind === "none" &&
+				getProfileRawIdentityEvidence(existingLegacyProfile.raw_json).kind ===
+					"none"
+			) {
+				// The first import created a contact without proof of an X ID.
+				// Replaying that contact gives us no reason to rekey it.
+				return preserveCurrentProfileState(incoming, existingLegacyProfile);
+			}
 			if (existingLegacyProfile) {
 				// Unproven imports must not erase prior identity evidence or vetoes.
 				const rawJson =
@@ -612,9 +637,15 @@ export function reconcileBackupProfileRows({
 						currentProfileRow(db, canonicalProfileId)?.raw_json ?? "{}",
 						externalUserId,
 					) ||
-					scratch
-						.prepare("select 1 from matched where id=?")
-						.get(canonicalProfileId)
+					(handoff?.retry &&
+						scratch
+							.prepare("select 1 from matched where id=?")
+							.get(canonicalProfileId)) ||
+					// A second alias must not create a canonical target that
+					// would make profile_me newly foldable only on replay.
+					(profileId !== "profile_me" &&
+						selectedAccount?.externalUserId === externalUserId &&
+						scratch.prepare("select 1 from owners where id='profile_me'").get())
 				)
 					throw collision;
 				for (const history of [
@@ -686,6 +717,19 @@ export function reconcileBackupProfileRows({
 		if (!externalUserId || !incomingHandle) return incoming;
 
 		const current = currentProfileRow(db, profileId);
+		if (
+			handoff &&
+			(profileRawIdentityVetoesExternalUserId(
+				String(incoming.raw_json),
+				externalUserId,
+			) ||
+				(current &&
+					profileRawIdentityVetoesExternalUserId(
+						current.raw_json,
+						externalUserId,
+					)))
+		)
+			throw handoff.error;
 		const incomingLastSeenAt = importedLastSeen(profileId, incoming);
 		const currentLastSeenAt = current
 			? liveProfileStateLastSeenAt(db, profileId, current, handoff)
@@ -706,53 +750,32 @@ export function reconcileBackupProfileRows({
 			return preserveCurrentProfileState(incoming, current);
 		}
 
-		// A previously rejected claim may still be newer than this profile.
-		// Check its holder before alias discovery can rewrite references.
-		if (
-			handoff &&
-			current &&
-			(incomingLastSeenAt
-				? (liveProfileStateLastSeenAt(db, profileId, incoming, handoff) ??
-						"") >= incomingLastSeenAt
-				: currentIsPlaceholder)
-		) {
-			const holder = db
-				.prepare(
-					"select id,handle,raw_json from profiles where lower(handle)=lower(?) and id<>?",
+		// Replaying the same rejected claim cannot take a different owner's
+		// handle, even if the snapshot upsert retained a different date format.
+		if (handoff && !handoff.retry && current) {
+			if (scratch.prepare("select 1 from blocked where id=?").get(profileId))
+				return preserveCurrentProfileState(incoming, current);
+			const normalized: PortableProfileRow = {
+				...backupProfileDefaults(incoming),
+				raw_json: repairRawIdentity(
+					String(incoming.raw_json),
+					externalUserId,
+					incomingHandle,
+				),
+			};
+			if (
+				PROFILE_MUTABLE_COLUMNS.every(
+					(column) => current[column] === normalized[column],
 				)
-				.get(incomingHandle, profileId) as ProfileIdentityCollision | undefined;
-			const blocked =
-				holder &&
-				canonicalExternalUserId(holder.id) &&
-				!canReassignBackupProfileHandle(
-					db,
-					incomingLastSeenAt,
-					holder,
-					handoff,
-				);
-			if (blocked) return preserveCurrentProfileState(incoming, current);
-			if (!incomingLastSeenAt) {
-				const normalized: PortableProfileRow = {
-					...backupProfileDefaults(incoming),
-					raw_json: repairRawIdentity(
-						String(incoming.raw_json),
-						externalUserId,
-						incomingHandle,
-					),
-				};
-				if (
-					PROFILE_MUTABLE_COLUMNS.every(
-						(column) => current[column] === normalized[column],
-					)
-				)
-					return preserveCurrentProfileState(incoming, current);
-			}
+			)
+				return preserveCurrentProfileState(incoming, current);
 		}
 
 		const reconciliation = reconcileCanonicalXProfileIdentity({
 			db,
 			foreignSelf,
 			discoverLegacyProfiles: profileId !== foreignSelf,
+			preserveBioDates: Boolean(handoff),
 			externalUserId,
 			canonicalProfileId: profileId,
 			incomingHandle,
@@ -836,13 +859,13 @@ export function finalizeBackupProfileRows({
 			continue;
 		}
 
-		if (handoff?.collision)
+		if (handoff)
 			checkAliasReferences(
 				db,
 				profileId,
 				canonicalProfileId,
 				externalUserId,
-				handoff.collision,
+				handoff.error,
 			);
 		const current = currentProfileRow(db, canonicalProfileId);
 		const currentLastSeenAt = current
@@ -867,7 +890,7 @@ export function finalizeBackupProfileRows({
 			discoverLegacyProfiles: false,
 			foreignSelf,
 			skipCanonicalSnapshot: true,
-			preserveBioDates: Boolean(handoff) && preserveCanonicalMutableState,
+			preserveBioDates: Boolean(handoff),
 			canReassignHandleCollision: (collision) =>
 				canReassignBackupProfileHandle(
 					db,
@@ -905,7 +928,9 @@ export function finalizeBackupProfileRows({
 				handle,
 			);
 			writeProfileState(db, canonicalProfileId, state);
-			syncProfileBioEntitiesForProfileId(db, canonicalProfileId);
+			syncProfileBioEntitiesForProfileId(db, canonicalProfileId, {
+				preserveLastSeen: Boolean(handoff),
+			});
 			if (
 				newerIncomingState &&
 				plan.incomingLastSeenAt &&
@@ -923,7 +948,7 @@ export function finalizeBackupProfileRows({
 			syncIdentitySearchIndexForProfileIds(db, [canonicalProfileId]);
 		}
 	}
-	if (handoff?.collision) {
+	if (handoff?.retry) {
 		// Ordinary upserts retain non-empty strings and maximum counts.
 		// A handoff must instead keep the complete winning observation.
 		const refresh: string[] = [];
@@ -1616,9 +1641,9 @@ export function reconcileCanonicalXProfileIdentity({
 			continue;
 		// Rekeying also imported the alias's bio entities. Recompute their
 		// active flags without dating an unchanged bio again on replay.
-		const preserveLastSeen =
-			preserveBioDates && profileId === canonicalProfileId;
-		syncProfileBioEntitiesForProfileId(db, profileId, { preserveLastSeen });
+		syncProfileBioEntitiesForProfileId(db, profileId, {
+			preserveLastSeen: preserveBioDates,
+		});
 	}
 	syncIdentitySearchIndexForProfileIds(db, [...affectedSubjects]);
 

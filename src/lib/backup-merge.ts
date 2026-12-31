@@ -4,7 +4,7 @@ import { type BackupSource, rememberBackupOwner } from "./backup-identity";
 import { inputRows } from "./backup-input";
 import { readSyncCache, writeSyncCache, deleteSyncCache } from "./sync-cache";
 import {
-	checkHandoffReferences,
+	guardHandoffReferences,
 	type BackupHandoff,
 } from "./backup-handle-handoffs";
 import {
@@ -129,7 +129,16 @@ export function mergeBackupRows(
 
 	const generation = JSON.stringify([manifest.backupHash, manifest.selfUserId]);
 	const previous = readSyncCache<string>(handoffKey, db)?.value;
-	const replay = previous === generation ? { scratch } : undefined;
+	const replay =
+		previous === generation
+			? {
+					scratch,
+					retry: false,
+					error: new Error(
+						"Cannot safely reconcile profile or account evidence on backup replay. Nothing was changed.",
+					),
+				}
+			: undefined;
 	// A receipt never skips any table or authorizes an ownership change.
 	const apply = (handoff?: BackupHandoff) =>
 		applyBackupRows(db, scratch, manifest, mode, repoPath, source, handoff);
@@ -146,7 +155,7 @@ export function mergeBackupRows(
 			error.message !== "UNIQUE constraint failed: profiles.handle"
 		)
 			throw error;
-		apply({ scratch, collision: error });
+		apply({ scratch, retry: true, error });
 		if (!replay) writeSyncCache(handoffKey, generation, db);
 		return;
 	}
@@ -172,7 +181,7 @@ function applyBackupRows(
 		mode === "merge" ? source.prepare(db, manifest, repoPath) : undefined;
 	const read = (table: string) =>
 		inputRows(scratch, table, translation?.translate);
-	if (handoff?.collision) checkHandoffReferences(db, read, handoff.collision);
+	const verifyReferences = handoff && guardHandoffReferences(db, read, handoff);
 	if (version < 2) migrateLegacyTweets(scratch);
 	scratch.exec(`
 		create table revisions(root text, id text, rank integer, seen text);
@@ -254,6 +263,7 @@ function applyBackupRows(
 			handoff,
 			foreignSelf: translation?.foreignSelf,
 		});
+	verifyReferences?.();
 	reconcileRevisions(db, scratch);
 	reconcileTweetTombstones(db);
 }

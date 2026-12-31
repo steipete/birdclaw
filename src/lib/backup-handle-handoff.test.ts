@@ -338,31 +338,41 @@ it("can import a separate conversation from another owner using the same account
 	]);
 });
 
-it("never rewrites local-only references during replay of a rejected handle claim", async () => {
-	const { db, repoPath } = await handoff((remote) => {
-		profile(remote, 3, "protected", newer);
-	});
-	// The rejected state is already in local history more recently than in the backup.
-	profile(db, 3, "protected", "2026-09-01T00:00:00.000Z");
-	db.exec("delete from profiles where id='profile_user_3'");
-	profile(db, 3, "current", older);
-	profile(db, 4, "protected", "2026-12-01T00:00:00.000Z");
-	insertTestProfile(db, {
-		id: "local_alias",
-		handle: "friend",
-		rawJson: '{"id":"3"}',
-	});
-	insertTestTweet(db, { id: "alias-post", authorProfileId: "local_alias" });
-	db.exec(
-		`insert into follow_edges values('local','following','profile_user_3','99','test',1,'2025','2025',null,'2025')`,
-	);
-	const first = await importBackup({ db, repoPath });
-	const second = await importBackup({ db, repoPath });
-	expect(db.prepare("select external_user_id from follow_edges").get()).toEqual(
-		{ external_user_id: "99" },
-	);
-	expect(second.fingerprint).toEqual(first.fingerprint);
-});
+it.each([
+	["2026-09-01T00:00:00.000Z", newer],
+	["2026-11-01T00:00:00Z", "2026-11-01T00:00:00.500Z"],
+])(
+	"protects local references on replay with history at %s and a rejected claim at %s",
+	async (prior, claim) => {
+		const { db, repoPath } = await handoff((remote) => {
+			profile(remote, 3, "protected", claim);
+		});
+		profile(db, 3, "protected", prior);
+		db.exec("delete from profiles where id='profile_user_3'");
+		profile(db, 3, "current", older);
+		profile(db, 4, "protected", "2026-12-01T00:00:00.000Z");
+		insertTestProfile(db, {
+			id: "local_alias",
+			handle: "friend",
+			rawJson: '{"id":"3"}',
+		});
+		insertTestTweet(db, { id: "alias-post", authorProfileId: "local_alias" });
+		db.exec(
+			`insert into follow_edges values('local','following','profile_user_3','99','test',1,'2025','2025',null,'2025')`,
+		);
+		const first = await importBackup({ db, repoPath });
+		const second = await importBackup({ db, repoPath });
+		expect(
+			db.prepare("select external_user_id from follow_edges").get(),
+		).toEqual({ external_user_id: "99" });
+		expect(
+			db
+				.prepare("select author_profile_id from tweets where id='alias-post'")
+				.get(),
+		).toEqual({ author_profile_id: "local_alias" });
+		expect(second.fingerprint).toEqual(first.fingerprint);
+	},
+);
 
 it("handles a separate dated alias with a bio", async () => {
 	const { db, repoPath } = await handoff((remote) => {
@@ -679,5 +689,161 @@ it.each(["account", "tweet", "List"])(
 				)
 				.get(),
 		).toBeUndefined();
+	},
+);
+
+it("does not redate employees when a dated organization alias is rekeyed", async () => {
+	const { db, repoPath } = await handoff((remote) => {
+		insertTestProfile(remote, {
+			id: "org_alias",
+			handle: "org",
+			rawJson: '{"id":"3"}',
+		});
+		recordProfileSnapshot(remote, "org_alias", "test", newer);
+		profile(remote, 4, "employee", newer);
+		remote.exec(`insert into profile_affiliations(subject_profile_id,organization_profile_id,organization_name,organization_handle,label,source,is_active,first_seen_at,last_seen_at,raw_json,updated_at)
+			values('profile_user_4','org_alias','MyOrg','org','Employer','test',1,'2026-08-01','2026-08-01','{}','2026-08-01')`);
+		syncProfileBioEntitiesForProfileId(remote, "profile_user_4");
+		remote
+			.prepare("update profile_bio_entities set first_seen_at=?,last_seen_at=?")
+			.run(newer, newer);
+	});
+	const first = await importBackup({ db, repoPath });
+	const second = await importBackup({ db, repoPath });
+	expect(second.fingerprint).toEqual(first.fingerprint);
+	expect(
+		db
+			.prepare(
+				"select value, last_seen_at from profile_bio_entities where profile_id='profile_user_4' and value='@org' and is_active=1",
+			)
+			.get(),
+	).toEqual({ value: "@org", last_seen_at: newer });
+});
+
+it("keeps an undated self alias from becoming foldable only after a second alias creates its target", async () => {
+	const { db, repoPath } = await handoff((remote) => {
+		insertTestAccount(remote, {
+			id: "primary",
+			handle: "@self",
+			externalUserId: "33",
+			isDefault: 1,
+		});
+		insertTestProfile(remote, {
+			id: "profile_me",
+			handle: "self",
+			rawJson: '{"id":"33"}',
+		});
+		insertTestProfile(remote, {
+			id: "friend",
+			handle: "prior",
+			rawJson: '{"id":"33"}',
+		});
+		recordProfileSnapshot(remote, "friend", "test", newer);
+	});
+	messages(db, "self", "33", "outbound");
+	db.exec(
+		"update accounts set is_default=1;insert into follow_edges values('primary','following','profile_me','99','test',1,'2025','2025',null,'2025')",
+	);
+	await expectRollback(db, repoPath);
+	expect(
+		db.prepare("select sender_profile_id,direction from dm_messages").get(),
+	).toEqual({ sender_profile_id: "profile_me", direction: "outbound" });
+});
+
+it("refuses a receipt replay that would undo a local DM ownership change", async () => {
+	const { db, repoPath } = await handoff((remote) => {
+		messages(remote, "remote", "42", "inbound");
+		remote.exec("update dm_messages set sender_profile_id='profile_user_1'");
+	});
+	insertTestAccount(db, {
+		id: "primary",
+		handle: "@local",
+		externalUserId: "33",
+		isDefault: 1,
+	});
+	insertTestProfile(db, {
+		id: "profile_me",
+		handle: "local",
+		rawJson: '{"id":"33"}',
+	});
+	await importBackup({ db, repoPath });
+	db.exec(
+		"update dm_conversations set account_id='primary'; update dm_messages set sender_profile_id='profile_me',direction='outbound'",
+	);
+	await expectRollback(db, repoPath);
+	expect(
+		db.prepare("select sender_profile_id,direction from dm_messages").get(),
+	).toEqual({ sender_profile_id: "profile_me", direction: "outbound" });
+});
+
+it("accepts a replay whose DM refers to the same contact through its original alias", async () => {
+	const { db, repoPath } = await handoff((remote) => {
+		insertTestAccount(remote, {
+			id: "primary",
+			handle: "@self",
+			externalUserId: "33",
+			isDefault: 1,
+		});
+		insertTestProfile(remote, {
+			id: "friend",
+			handle: "prior",
+			rawJson: '{"id":"3"}',
+		});
+		recordProfileSnapshot(remote, "friend", "test", newer);
+		remote.exec(`insert into dm_conversations(id,account_id,participant_profile_id,title,last_message_at) values('chat','primary','friend','Chat','2026-01-01');
+			insert into dm_messages(id,conversation_id,sender_profile_id,text,created_at,direction) values('incoming','chat','friend','Message','2026-01-01','inbound')`);
+	});
+	const first = await importBackup({ db, repoPath });
+	expect((await importBackup({ db, repoPath })).fingerprint).toEqual(
+		first.fingerprint,
+	);
+	expect(
+		db
+			.prepare("select sender_profile_id from dm_messages where id='incoming'")
+			.get(),
+	).toEqual({ sender_profile_id: "profile_user_3" });
+});
+
+it("replays an unproven contact without attaching its posts to any numeric ID", async () => {
+	const { db, repoPath } = await handoff((remote) => {
+		insertTestProfile(remote, {
+			id: "old_contact",
+			handle: "old_contact",
+			rawJson: "{}",
+		});
+		insertTestTweet(remote, {
+			id: "legacy-post",
+			authorProfileId: "old_contact",
+		});
+	});
+	const first = await importBackup({ db, repoPath });
+	expect((await importBackup({ db, repoPath })).fingerprint).toEqual(
+		first.fingerprint,
+	);
+	expect(
+		db
+			.prepare("select author_profile_id from tweets where id='legacy-post'")
+			.get(),
+	).toEqual({ author_profile_id: "old_contact" });
+});
+
+it.each([
+	["@held", "held"],
+	["held", " @HELD "],
+])(
+	"uses the same handle key for %s and %s on replay",
+	async (local, incoming) => {
+		const { db, repoPath } = await handoff((remote) =>
+			profile(remote, 3, incoming, newer),
+		);
+		profile(db, 3, "current", older);
+		profile(db, 4, local, "2026-12-01T00:00:00.000Z");
+		const first = await importBackup({ db, repoPath });
+		expect((await importBackup({ db, repoPath })).fingerprint).toEqual(
+			first.fingerprint,
+		);
+		expect(
+			db.prepare("select handle from profiles where id='profile_user_3'").get(),
+		).toEqual({ handle: "current" });
 	},
 );

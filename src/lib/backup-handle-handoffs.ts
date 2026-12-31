@@ -6,16 +6,23 @@ import type { Database } from "./sqlite";
 // Present only after a failed merge or on replay of the same generation.
 export interface BackupHandoff {
 	scratch: Database;
-	collision?: Error;
+	retry: boolean;
+	error: Error;
 }
 
 // A failed merge may have protected local messages from a second account.
 // Compare the account keys *after* BackupSource has translated incoming IDs.
-export function checkHandoffReferences(
+export function guardHandoffReferences(
 	db: Database,
 	read: (name: string) => Iterable<Row>,
-	collision: Error,
+	{ scratch, retry, error }: BackupHandoff,
 ) {
+	// The first retry may fold an incoming alias. Its original spelling can
+	// differ from the stored ID on replay. Check the final identity in that
+	// case, inside the write transaction, without staging message contents.
+	scratch.exec("create table shared_refs (name text, args text)");
+	const save = scratch.prepare("insert into shared_refs values(?,?)");
+	const verify = new Map<string, ReturnType<Database["prepare"]>>();
 	for (const [name, keys, columns] of [
 		["accounts", ["id"], ["external_user_id"]],
 		["dm_conversations", ["id"], ["account_id", "participant_profile_id"]],
@@ -52,18 +59,41 @@ export function checkHandoffReferences(
 			["external_user_id"],
 		],
 	] as const) {
-		// Compare before any upsert. Afterwards the incoming reference can
-		// already have overwritten the only evidence of a different owner.
+		const key = keys.map((field) => field + "=?").join(" and ");
 		const changed = db.prepare(
-			`select 1 from ${name} where ${keys.map((key) => key + "=?").join(" and ")}
-			 and (${columns.map((key) => `${key} is not ?`).join(" or ")})`,
+			`select ${columns.join(",")} from ${name} where ${key}
+			 and (${columns.map((field) => `${field} is not ?`).join(" or ")})`,
 		);
 		const fields = [...keys, ...columns];
 		for (const row of read(name)) {
-			if (changed.get(...fields.map((key) => row[key] ?? null)))
-				throw collision;
+			const previous = changed.get(
+				...fields.map((field) => row[field] ?? null),
+			) as Row | undefined;
+			if (!previous) continue;
+			if (retry) throw error;
+			if (!verify.has(name))
+				verify.set(
+					name,
+					db.prepare(
+						`select 1 from ${name} where ${key} and ${columns.map((field) => field + " is ?").join(" and ")}`,
+					),
+				);
+			save.run(
+				name,
+				JSON.stringify([
+					...keys.map((k) => row[k]),
+					...columns.map((k) => previous[k]),
+				]),
+			);
 		}
 	}
+	return () => {
+		for (const { name, args } of scratch
+			.prepare("select * from shared_refs")
+			.iterate() as Iterable<{ name: string; args: string }>) {
+			if (!verify.get(name)?.get(...JSON.parse(args))) throw error;
+		}
+	};
 }
 
 // An ordinary upsert can combine two observations (for example by keeping
