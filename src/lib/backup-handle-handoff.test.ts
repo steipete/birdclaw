@@ -804,6 +804,31 @@ it("accepts a replay whose DM refers to the same contact through its original al
 	).toEqual({ sender_profile_id: "profile_user_3" });
 });
 
+it("keeps the shared unknown author of archive likes during a handoff", async () => {
+	function unknown(db: Database) {
+		insertTestProfile(db, {
+			id: "profile_unknown",
+			handle: "unknown",
+			rawJson: "{}",
+		});
+	}
+	const { db, repoPath } = await handoff((remote) => {
+		unknown(remote);
+		insertTestTweet(remote, {
+			id: "liked",
+			authorProfileId: "profile_unknown",
+		});
+	});
+	unknown(db);
+	const first = await importBackup({ db, repoPath });
+	expect((await importBackup({ db, repoPath })).fingerprint).toEqual(
+		first.fingerprint,
+	);
+	expect(
+		db.prepare("select author_profile_id from tweets where id='liked'").get(),
+	).toEqual({ author_profile_id: "profile_unknown" });
+});
+
 it("replays an unproven contact without attaching its posts to any numeric ID", async () => {
 	const { db, repoPath } = await handoff((remote) => {
 		insertTestProfile(remote, {

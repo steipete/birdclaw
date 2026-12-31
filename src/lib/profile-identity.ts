@@ -536,7 +536,6 @@ export function reconcileBackupProfileRows({
 					: provenExternalUserId(incomingRawJson);
 			if (
 				handoff &&
-				!handoff.retry &&
 				existingLegacyProfile &&
 				profileId !== "profile_me" &&
 				existingLegacyProfile.handle === incomingHandle &&
@@ -544,8 +543,8 @@ export function reconcileBackupProfileRows({
 				getProfileRawIdentityEvidence(existingLegacyProfile.raw_json).kind ===
 					"none"
 			) {
-				// The first import created a contact without proof of an X ID.
-				// Replaying that contact gives us no reason to rekey it.
+				// Archives can share an unproven contact such as profile_unknown.
+				// Keep the local row without inferring a numeric ID or moving posts.
 				return preserveCurrentProfileState(incoming, existingLegacyProfile);
 			}
 			if (existingLegacyProfile) {
