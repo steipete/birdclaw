@@ -141,7 +141,9 @@ Birdclaw does not repair past attribution errors. For archives merged with earli
 
 `--restore` restores exactly from backup and **deletes local portable rows first**. Use it when you want a known-clean state from the backup, e.g. on a new machine. The older `--replace` spelling remains as a deprecated alias.
 
-If a merge into an older archive fails with `UNIQUE constraint failed: profiles.handle`, an X handle may have moved between accounts ([#287](https://github.com/steipete/birdclaw/issues/287)). Nothing was changed. **Only on a machine that holds a copy**, copy the database first, then run `birdclaw backup import <repo> --restore`. This replaces the local archive and **deletes local-only rows**.
+When an X handle moves between accounts, a schema 8 merge can fail on the unique profile handle constraint ([#287](https://github.com/steipete/birdclaw/issues/287)). Birdclaw rolls that attempt back and retries once using the dates of matching profile snapshots. A displaced profile keeps an available alternative or gets a stable placeholder. Its tweets stay with its numeric ID.
+
+The retry stops if it would change the owner of an existing DM conversation, overwrite a conflicting profile ID or require an undated alias merge. If the merge still fails, nothing was changed. **Only on a machine that holds a copy**, copy the database first, then run `birdclaw backup import <repo> --restore`. This replaces the local archive and **deletes local-only rows**.
 
 Large imports stage input and identity indexes in a private temporary SQLite file before applying bounded batches in one write transaction. Allow temporary disk space for the incoming data and its indexes. Validation streams each file and uses temporary SQLite storage to match schema 9 observations.
 

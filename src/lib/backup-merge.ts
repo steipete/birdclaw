@@ -2,6 +2,7 @@ import type { Database } from "./sqlite";
 import type { BackupImportMode, BackupManifest } from "./backup";
 import { type BackupSource, rememberBackupOwner } from "./backup-identity";
 import { inputRows } from "./backup-input";
+import { checkHandoffReferences } from "./backup-handle-handoffs";
 import {
 	BACKUP_TABLE_CODECS,
 	adaptLegacyTweetState,
@@ -115,6 +116,35 @@ export function mergeBackupRows(
 	repoPath: string,
 	source: BackupSource,
 ) {
+	const apply = (collision?: Error) =>
+		applyBackupRows(db, scratch, manifest, mode, repoPath, source, collision);
+	if (mode !== "merge" || manifest.schemaVersion !== 8) return apply();
+
+	// Keep the writer lock and the original staged input. Both databases
+	// must roll back, including the scratch tables built while merging.
+	try {
+		db.transaction(scratch.transaction(() => apply()))();
+	} catch (error) {
+		if (
+			!(error instanceof Error) ||
+			!("errcode" in error) ||
+			error.errcode !== 2067 || // SQLITE_CONSTRAINT_UNIQUE
+			error.message !== "UNIQUE constraint failed: profiles.handle"
+		)
+			throw error;
+		apply(error);
+	}
+}
+
+function applyBackupRows(
+	db: Database,
+	scratch: Database,
+	manifest: BackupManifest,
+	mode: BackupImportMode,
+	repoPath: string,
+	source: BackupSource,
+	collision?: Error,
+) {
 	const version = manifest.schemaVersion;
 	const repository = getImportRepository(db);
 	if (mode === "replace") {
@@ -125,6 +155,7 @@ export function mergeBackupRows(
 		mode === "merge" ? source.prepare(db, manifest, repoPath) : undefined;
 	const read = (table: string) =>
 		inputRows(scratch, table, translation?.translate);
+	if (collision) checkHandoffReferences(db, read, collision);
 	if (version < 2) migrateLegacyTweets(scratch);
 	scratch.exec(`
 		create table revisions(root text, id text, rank integer, seen text);
@@ -148,6 +179,7 @@ export function mergeBackupRows(
 				db,
 				scratch,
 				foreignSelf: translation?.foreignSelf,
+				collision,
 				profileRows: () => read("profiles"),
 				profileSnapshotRows: read("profile_snapshots"),
 				selectedAccount: db.prepare("select 1 from accounts limit 1").get()
@@ -202,6 +234,7 @@ export function mergeBackupRows(
 		finalizeBackupProfileRows({
 			db,
 			legacyProfileMergePlans: plans,
+			handoffs: collision ? { scratch, collision } : undefined,
 			foreignSelf: translation?.foreignSelf,
 		});
 	reconcileRevisions(db, scratch);
