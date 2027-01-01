@@ -128,17 +128,22 @@ export function mergeBackupRows(
 		return applyBackupRows(db, scratch, manifest, mode, repoPath, source);
 
 	const generation = JSON.stringify([manifest.backupHash, manifest.selfUserId]);
-	const previous = readSyncCache<string>(handoffKey, db)?.value;
-	const replay =
-		previous === generation
-			? {
-					scratch,
-					retry: false,
-					error: new Error(
-						"Cannot safely reconcile profile or account evidence on backup replay. Nothing was changed.",
-					),
-				}
-			: undefined;
+	const stored = readSyncCache<unknown>(handoffKey, db)?.value;
+	const previous = Array.isArray(stored)
+		? stored.filter((item): item is string => typeof item === "string")
+		: typeof stored === "string"
+			? [stored]
+			: [];
+	const hasReceipt = previous.includes(generation);
+	const replay = hasReceipt
+		? {
+				scratch,
+				retry: false,
+				error: new Error(
+					"Cannot safely reconcile profile or account evidence on backup replay. Nothing was changed.",
+				),
+			}
+		: undefined;
 	// A receipt never skips any table or authorizes an ownership change.
 	const apply = (handoff?: BackupHandoff) =>
 		applyBackupRows(db, scratch, manifest, mode, repoPath, source, handoff);
@@ -156,10 +161,9 @@ export function mergeBackupRows(
 		)
 			throw error;
 		apply({ scratch, retry: true, error });
-		if (!replay) writeSyncCache(handoffKey, generation, db);
+		if (!hasReceipt) writeSyncCache(handoffKey, [...previous, generation], db);
 		return;
 	}
-	if (previous && !replay) deleteSyncCache(handoffKey, db);
 }
 
 function applyBackupRows(
@@ -175,6 +179,7 @@ function applyBackupRows(
 	const repository = getImportRepository(db);
 	if (mode === "replace") {
 		repository.clearBackupImport();
+		deleteSyncCache(handoffKey, db);
 		rememberBackupOwner(db, manifest);
 	}
 	const translation =

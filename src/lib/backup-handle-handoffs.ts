@@ -96,6 +96,19 @@ export function guardHandoffReferences(
 	};
 }
 
+export function recordPaddedLocalHandle(
+	put: ReturnType<Database["prepare"]>,
+	id: string,
+	rawHandle: string,
+) {
+	const handleKey = profileHandleKey(rawHandle);
+	// Match SQLite's ASCII-only lower() so padded and non-ASCII case variants are tracked.
+	const sqliteLowerRaw = rawHandle.replace(/[A-Z]/g, (c) => c.toLowerCase());
+	if (handleKey !== sqliteLowerRaw && `@${handleKey}` !== sqliteLowerRaw)
+		put.run(handleKey, rawHandle, id);
+	return handleKey;
+}
+
 // An ordinary upsert can combine two observations (for example by keeping
 // the higher follower count). On replay neither snapshot would match.
 export function matchBackupHandles({
@@ -116,7 +129,8 @@ export function matchBackupHandles({
 	scratch.exec(`
 		create table claims(id text, handle text, incoming integer, seen text, payload text,
 			primary key(id,incoming), unique(handle,incoming)) without rowid;
-		create table matched(id text primary key, handle text unique, changed integer, payload text) without rowid;
+		create table matched(id text primary key, handle text unique, changed integer, contested integer default 0, payload text) without rowid;
+		create table padded_local_handles(handle text, raw text, id text);
 	`);
 	if (
 		scratch
@@ -125,6 +139,9 @@ export function matchBackupHandles({
 	)
 		throw collision;
 	const put = scratch.prepare("insert or ignore into claims values(?,?,?,?,?)");
+	const putPadded = scratch.prepare(
+		"insert into padded_local_handles values(?,?,?)",
+	);
 	function claim(row: Row, incoming: boolean) {
 		const id = String(row.id);
 		const seen = rank(id, row, incoming);
@@ -143,20 +160,22 @@ export function matchBackupHandles({
 	const imported = scratch.prepare(
 		"select 1 from claims where id=? and incoming=1",
 	);
+	// Only numeric incoming claims participate in handle matching; independent
+	// legacy aliases stay with the existing alias planner (PR #248).
 	const claimant = scratch.prepare(
-		"select id from owners where handle=? and id<>?",
+		"select id from claims where incoming=1 and handle=? and id<>? limit 1",
 	);
 	let contested = false;
 	for (const row of db
 		.prepare("select * from profiles")
 		.iterate() as Iterable<Row>) {
-		const other = claimant.get(profileHandleKey(String(row.handle)), row.id) as
-			| { id: string }
-			| undefined;
-		if (other) {
-			if (!imported.get(other.id)) throw collision;
-			contested = true;
-		}
+		const handleKey = recordPaddedLocalHandle(
+			putPadded,
+			String(row.id),
+			String(row.handle),
+		);
+		const other = claimant.get(handleKey, row.id) as { id: string } | undefined;
+		if (other) contested = true;
 		if (other || imported.get(row.id)) claim(row, false);
 	}
 	if (!contested) throw collision;
@@ -165,15 +184,18 @@ export function matchBackupHandles({
 	// each remaining edge is the first choice for both its endpoints.
 	// Unique keys claim each profile and handle once, without a JS graph.
 	scratch.exec(`
-		insert or ignore into matched
+		insert or ignore into matched(id,handle,changed,payload)
 			select id,handle,incoming,payload from claims order by seen desc,incoming,id;
 	`);
 
 	// Release all losing handles before the first upsert, including swaps
 	// across batch boundaries. Retain undated history at the epoch.
+	const contestedIds = `select id from claims where handle in (
+		select handle from claims group by handle having count(distinct id) > 1)`;
 	const displaced = scratch.prepare(`
 		select c.id, c.seen from claims c left join matched m using(id)
-		where c.incoming=0 and c.handle is not m.handle order by c.id
+		where c.incoming=0 and c.handle is not m.handle
+		and c.id in (${contestedIds}) order by c.id
 	`);
 	for (const { id, seen } of displaced.iterate() as Iterable<{
 		id: string;
@@ -195,7 +217,7 @@ export function matchBackupHandles({
 		"select id from claims except select id from matched order by id",
 	);
 	const fallback =
-		scratch.prepare(`insert into matched select id,?,1,json_set(payload,'$.handle',?)
+		scratch.prepare(`insert into matched(id,handle,changed,payload) select id,?,1,json_set(payload,'$.handle',?)
 		from claims where id=? order by seen desc,incoming limit 1`);
 	for (const { id } of unassigned.iterate() as Iterable<{ id: string }>) {
 		const local = db
@@ -204,4 +226,7 @@ export function matchBackupHandles({
 		const handle = local?.handle ?? reserve(id, "stub");
 		fallback.run(handle, handle, id);
 	}
+	// Only profiles participating in a handle collision with another ID need
+	// the complete-state write; independent renames keep ordinary merge rules.
+	scratch.exec(`update matched set contested=1 where id in (${contestedIds})`);
 }

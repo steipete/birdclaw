@@ -10,6 +10,7 @@ import {
 import { profileHandleKey } from "./profile-row";
 import {
 	matchBackupHandles,
+	recordPaddedLocalHandle,
 	type BackupHandoff,
 } from "./backup-handle-handoffs";
 
@@ -380,6 +381,10 @@ function currentProfileRow(db: Database, profileId: string) {
 		| undefined;
 }
 
+// Keeps idx_profiles_handle_lower while matching '@handle' and exact padded handles.
+export const HANDLE_COLLISION_WHERE_SQL =
+	"lower(handle) in (?, '@' || ?, lower(?)) and id <> ?";
+
 function canReassignBackupProfileHandle(
 	db: Database,
 	incomingLastSeenAt: string | null | undefined,
@@ -414,6 +419,64 @@ function preserveCurrentProfileState(
 		preserved[column] = current[column];
 	}
 	return preserved;
+}
+
+function createHandoffUnavailableHandleKeys(
+	db: Database,
+	scratch: Database,
+	paddedReady: boolean,
+) {
+	let hasPadded = paddedReady;
+	return {
+		has(handle: string, excludeId?: string) {
+			if (
+				excludeId
+					? scratch
+							.prepare(
+								"select 1 from owners where handle=? and id<>? union all select 1 from reserved where handle=? limit 1",
+							)
+							.get(handle, excludeId, handle)
+					: scratch
+							.prepare(
+								"select 1 from owners where handle=? union all select 1 from reserved where handle=? limit 1",
+							)
+							.get(handle, handle)
+			)
+				return true;
+			if (!hasPadded) {
+				scratch.exec(
+					"create table if not exists padded_local_handles(handle text, raw text, id text)",
+				);
+				const putPadded = scratch.prepare(
+					"insert into padded_local_handles values(?,?,?)",
+				);
+				for (const row of db
+					.prepare("select id,handle from profiles")
+					.iterate() as Iterable<Pick<ProfileRow, "id" | "handle">>)
+					recordPaddedLocalHandle(putPadded, row.id, row.handle);
+				hasPadded = true;
+			}
+			const paddedRows = (
+				excludeId
+					? scratch
+							.prepare(
+								"select id, raw from padded_local_handles where handle=? and id<>?",
+							)
+							.all(handle, excludeId)
+					: scratch
+							.prepare(
+								"select id, raw from padded_local_handles where handle=?",
+							)
+							.all(handle)
+			) as Array<{ id: string; raw: string }>;
+			return paddedRows.some(
+				(padded) => currentProfileRow(db, padded.id)?.handle === padded.raw,
+			);
+		},
+		add(handle: string) {
+			scratch.prepare("insert or ignore into reserved values(?)").run(handle);
+		},
+	};
 }
 
 export function reconcileBackupProfileRows({
@@ -456,27 +519,26 @@ export function reconcileBackupProfileRows({
 	if (handoff && !handoff.retry) {
 		// Match the retry's handle normalization (including @ and whitespace)
 		// against the complete destination before alias discovery can change it.
-		scratch.exec("create table blocked(id text primary key) without rowid");
+		scratch.exec(`
+			create table blocked(id text primary key) without rowid;
+			create table padded_local_handles(handle text, raw text, id text);
+		`);
 		const block = scratch.prepare(
 			"insert or ignore into blocked select id from owners where handle=? and id<>?",
+		);
+		const putPadded = scratch.prepare(
+			"insert into padded_local_handles values(?,?,?)",
 		);
 		for (const row of db
 			.prepare("select id,handle from profiles")
 			.iterate() as Iterable<Pick<ProfileRow, "id" | "handle">>)
-			block.run(profileHandleKey(row.handle), row.id);
+			block.run(recordPaddedLocalHandle(putPadded, row.id, row.handle), row.id);
 	}
-	const unavailableHandleKeys = {
-		has: (handle: string) =>
-			Boolean(
-				scratch
-					.prepare(
-						"select 1 from owners where handle=? union all select 1 from reserved where handle=? limit 1",
-					)
-					.get(handle, handle),
-			),
-		add: (handle: string) =>
-			scratch.prepare("insert or ignore into reserved values(?)").run(handle),
-	};
+	const unavailableHandleKeys = createHandoffUnavailableHandleKeys(
+		db,
+		scratch,
+		Boolean(handoff),
+	);
 	if (handoff?.retry) {
 		matchBackupHandles({
 			db,
@@ -520,11 +582,13 @@ export function reconcileBackupProfileRows({
 		const canonicalUserId = canonicalExternalUserId(profileId);
 		if (handoff?.retry && canonicalUserId) {
 			const match = scratch
-				.prepare("select payload from matched where id=?")
-				.get(profileId) as { payload: string } | undefined;
+				.prepare("select payload, contested from matched where id=?")
+				.get(profileId) as { payload: string; contested: number } | undefined;
 			if (!match) throw handoff.error;
-			const state = JSON.parse(match.payload) as PortableProfileRow;
-			return { ...state, created_at: incoming.created_at };
+			if (match.contested) {
+				const state = JSON.parse(match.payload) as PortableProfileRow;
+				return { ...state, created_at: incoming.created_at };
+			}
 		}
 		if (!canonicalUserId && incomingHandle) {
 			const existingLegacyProfile = currentProfileRow(db, profileId);
@@ -538,7 +602,7 @@ export function reconcileBackupProfileRows({
 				handoff &&
 				existingLegacyProfile &&
 				profileId !== "profile_me" &&
-				existingLegacyProfile.handle === incomingHandle &&
+				(!handoff.retry || existingLegacyProfile.handle === incomingHandle) &&
 				getProfileRawIdentityEvidence(incomingRawJson).kind === "none" &&
 				getProfileRawIdentityEvidence(existingLegacyProfile.raw_json).kind ===
 					"none"
@@ -647,6 +711,29 @@ export function reconcileBackupProfileRows({
 						scratch.prepare("select 1 from owners where id='profile_me'").get())
 				)
 					throw collision;
+				if (handoff?.retry) {
+					// Displacing a numeric profile already placed in `matched` makes
+					// replay resolve to its older backup handle instead of the stale one.
+					const holder = scratch
+						.prepare(
+							"select id, contested from matched where handle=? and id<>?",
+						)
+						.get(profileHandleKey(incomingHandle), canonicalProfileId) as
+						| { id: string; contested: number }
+						| undefined;
+					if (holder) {
+						const holderRow = currentProfileRow(db, holder.id);
+						const holderSeen =
+							holderRow &&
+							liveProfileStateLastSeenAt(db, holder.id, holderRow, handoff);
+						if (
+							holder.contested ||
+							!holderSeen ||
+							incomingLastSeenAt > holderSeen
+						)
+							throw collision;
+					}
+				}
 				for (const history of [
 					db
 						.prepare(
@@ -690,15 +777,29 @@ export function reconcileBackupProfileRows({
 					: {}),
 			});
 
+			const incomingHandleKey = profileHandleKey(incomingHandle);
 			const handleCollision = Boolean(
 				scratch
 					.prepare("select 1 from owners where handle=? and id<>?")
-					.get(profileHandleKey(incomingHandle), profileId) ||
+					.get(incomingHandleKey, profileId) ||
 				db
-					.prepare(
-						"select 1 from profiles where lower(handle) = lower(?) and id <> ?",
-					)
-					.get(incomingHandle, profileId),
+					.prepare(`select 1 from profiles where ${HANDLE_COLLISION_WHERE_SQL}`)
+					.get(
+						incomingHandleKey,
+						incomingHandleKey,
+						incomingHandle,
+						profileId,
+					) ||
+				(handoff &&
+					(handoff.retry
+						? scratch
+								.prepare(
+									"select 1 from padded_local_handles where handle=? and id<>?",
+								)
+								.get(incomingHandleKey, profileId)
+						: scratch
+								.prepare("select 1 from blocked where id=?")
+								.get(profileId))),
 			);
 			if (handleCollision) {
 				incoming["handle"] = allocateReservedProfileHandle(
@@ -751,33 +852,54 @@ export function reconcileBackupProfileRows({
 
 		// Replaying the same rejected claim cannot take a different owner's
 		// handle, even if the snapshot upsert retained a different date format.
-		if (handoff && !handoff.retry && current) {
-			if (scratch.prepare("select 1 from blocked where id=?").get(profileId))
-				return preserveCurrentProfileState(incoming, current);
-			const normalized: PortableProfileRow = {
-				...backupProfileDefaults(incoming),
-				raw_json: repairRawIdentity(
+		if (handoff && !handoff.retry) {
+			if (scratch.prepare("select 1 from blocked where id=?").get(profileId)) {
+				if (current) return preserveCurrentProfileState(incoming, current);
+				const handle = allocateReservedProfileHandle(
+					db,
+					profileId,
+					"stub",
+					unavailableHandleKeys,
+				);
+				unavailableHandleKeys.add(handle);
+				incoming["handle"] = handle;
+				incoming["raw_json"] = repairRawIdentity(
 					String(incoming.raw_json),
 					externalUserId,
-					incomingHandle,
-				),
-			};
-			if (
-				PROFILE_MUTABLE_COLUMNS.every(
-					(column) => current[column] === normalized[column],
+					handle,
+				);
+				return incoming;
+			}
+			if (current) {
+				const normalized: PortableProfileRow = {
+					...backupProfileDefaults(incoming),
+					raw_json: repairRawIdentity(
+						String(incoming.raw_json),
+						externalUserId,
+						incomingHandle,
+					),
+				};
+				if (
+					PROFILE_MUTABLE_COLUMNS.every(
+						(column) => current[column] === normalized[column],
+					)
 				)
-			)
-				return preserveCurrentProfileState(incoming, current);
+					return preserveCurrentProfileState(incoming, current);
+			}
 		}
 
 		const reconciliation = reconcileCanonicalXProfileIdentity({
 			db,
 			foreignSelf,
-			discoverLegacyProfiles: profileId !== foreignSelf,
+			// During a handoff retry or replay, never silently fold local legacy
+			// aliases or overwrite stored external IDs on uncontested numeric profiles.
+			discoverLegacyProfiles: !handoff && profileId !== foreignSelf,
+			normalizeExternalIds: !handoff,
 			preserveBioDates: Boolean(handoff),
 			externalUserId,
 			canonicalProfileId: profileId,
 			incomingHandle,
+			unavailableHandleKeys,
 			canReassignHandleCollision: (collision) =>
 				canReassignBackupProfileHandle(
 					db,
@@ -789,7 +911,15 @@ export function reconcileBackupProfileRows({
 		const handle =
 			reconciliation.blockedHandleProfileIds.length === 0
 				? incomingHandle
-				: (current?.handle ?? allocateReservedProfileHandle(db, profileId));
+				: (current?.handle ??
+					allocateReservedProfileHandle(
+						db,
+						profileId,
+						"stub",
+						unavailableHandleKeys,
+					));
+		if (reconciliation.blockedHandleProfileIds.length > 0 && !current)
+			unavailableHandleKeys.add(handle);
 		incoming["handle"] = handle;
 		incoming["raw_json"] = repairRawIdentity(
 			typeof incoming.raw_json === "string" ? incoming.raw_json : "{}",
@@ -827,6 +957,9 @@ export function finalizeBackupProfileRows({
 	foreignSelf?: string;
 	legacyProfileMergePlans: Iterable<BackupLegacyProfileMergePlan>;
 }) {
+	const unavailableHandleKeys = handoff
+		? createHandoffUnavailableHandleKeys(db, handoff.scratch, true)
+		: undefined;
 	for (const plan of legacyProfileMergePlans) {
 		const { selectedAccount, externalUserId, canonicalProfileId, profileId } =
 			plan;
@@ -881,6 +1014,26 @@ export function finalizeBackupProfileRows({
 			preserveCanonicalMutableState && current
 				? current.handle
 				: (selectedAccount?.username ?? plan.incomingHandle);
+		const incomingHandleKey = profileHandleKey(incomingHandle);
+		if (handoff && (handoff.retry || !preserveCanonicalMutableState)) {
+			const paddedCollisions = handoff.scratch
+				.prepare(
+					`select id, raw from padded_local_handles
+					 where handle=? and id<>?
+					 and lower(raw) not in (?, '@' || ?, lower(?))`,
+				)
+				.iterate(
+					incomingHandleKey,
+					canonicalProfileId,
+					incomingHandleKey,
+					incomingHandleKey,
+					incomingHandle,
+				) as Iterable<{ id: string; raw: string }>;
+			for (const padded of paddedCollisions) {
+				if (currentProfileRow(db, padded.id)?.handle === padded.raw)
+					throw handoff.error;
+			}
+		}
 		// Each imported alias needs its own recency and identity-veto decision.
 		const reconciliation = reconcileCanonicalXProfileIdentity({
 			db,
@@ -890,6 +1043,7 @@ export function finalizeBackupProfileRows({
 			foreignSelf,
 			skipCanonicalSnapshot: true,
 			preserveBioDates: Boolean(handoff),
+			unavailableHandleKeys,
 			canReassignHandleCollision: (collision) =>
 				canReassignBackupProfileHandle(
 					db,
@@ -949,19 +1103,21 @@ export function finalizeBackupProfileRows({
 	}
 	if (handoff?.retry) {
 		// Ordinary upserts retain non-empty strings and maximum counts.
-		// A handoff must instead keep the complete winning observation.
+		// Only profiles participating in a handle collision or reassignment
+		// need the complete winning observation written back.
 		const refresh: string[] = [];
-		for (const { id, changed, payload } of handoff.scratch
-			.prepare("select id,changed,payload from matched")
+		for (const { id, changed, contested, payload } of handoff.scratch
+			.prepare("select id,changed,contested,payload from matched")
 			.iterate() as Iterable<{
 			id: string;
 			changed: number;
+			contested: number;
 			payload: string;
 		}>) {
 			if (refresh.length === 256)
 				syncIdentitySearchIndexForProfileIds(db, refresh.splice(0));
 			refresh.push(id);
-			if (changed) {
+			if (contested && changed) {
 				const state = backupProfileDefaults(JSON.parse(payload)) as ProfileRow;
 				state.raw_json = repairRawIdentity(
 					state.raw_json,
@@ -970,7 +1126,7 @@ export function finalizeBackupProfileRows({
 				);
 				writeProfileState(db, id, state);
 			}
-			// The entity upsert also ran for the losing observation.
+			// Keep bio entities in sync with the final bio so replay is stable.
 			syncProfileBioEntitiesForProfileId(db, id, { preserveLastSeen: true });
 		}
 		syncIdentitySearchIndexForProfileIds(db, refresh);
@@ -1034,10 +1190,13 @@ function collisionHandle(
 	while (
 		unavailableHandleKeys.has(profileHandleKey(candidate)) ||
 		db
-			.prepare(
-				"select 1 from profiles where lower(handle) = lower(?) and id <> ?",
+			.prepare(`select 1 from profiles where ${HANDLE_COLLISION_WHERE_SQL}`)
+			.get(
+				profileHandleKey(candidate),
+				profileHandleKey(candidate),
+				candidate,
+				profileId,
 			)
-			.get(candidate, profileId)
 	) {
 		candidate = `${base}_${suffix++}`;
 	}
@@ -1159,7 +1318,12 @@ function mergeCurrentProfile(
 	);
 	if (profileHandleKey(mergedHandle) === profileHandleKey(source.handle)) {
 		db.prepare("update profiles set handle = ? where id = ?").run(
-			allocateReservedProfileHandle(db, oldProfileId, "stale"),
+			allocateReservedProfileHandle(
+				db,
+				oldProfileId,
+				"stale",
+				new Set([profileHandleKey(source.handle)]),
+			),
 			oldProfileId,
 		);
 	}
@@ -1493,10 +1657,12 @@ export function reconcileCanonicalXProfileIdentity({
 	provenLegacyProfileIds = new Set<string>(),
 	foreignSelf,
 	discoverLegacyProfiles = true,
+	normalizeExternalIds = true,
 	preserveBioDates = false,
 	skipCanonicalSnapshot = false,
 	preserveCanonicalMutableStateForLegacyProfileIds = new Set<string>(),
 	skipIdentityMergeSnapshotForLegacyProfileIds = new Set<string>(),
+	unavailableHandleKeys,
 	canReassignHandleCollision,
 }: {
 	db: Database;
@@ -1506,10 +1672,15 @@ export function reconcileCanonicalXProfileIdentity({
 	provenLegacyProfileIds?: ReadonlySet<string>;
 	foreignSelf?: string;
 	discoverLegacyProfiles?: boolean;
+	normalizeExternalIds?: boolean;
 	preserveBioDates?: boolean;
 	skipCanonicalSnapshot?: boolean;
 	preserveCanonicalMutableStateForLegacyProfileIds?: ReadonlySet<string>;
 	skipIdentityMergeSnapshotForLegacyProfileIds?: ReadonlySet<string>;
+	unavailableHandleKeys?: {
+		has: (handle: string, excludeId?: string) => boolean;
+		add?: (handle: string) => void;
+	};
 	canReassignHandleCollision?: (collision: ProfileIdentityCollision) => boolean;
 }) {
 	const explicitLegacyIds = [...provenLegacyProfileIds];
@@ -1576,7 +1747,7 @@ export function reconcileCanonicalXProfileIdentity({
 		}
 	}
 	// Translating an incoming alias is not proof for stored List or follow IDs.
-	if (canonicalProfileId !== foreignSelf)
+	if (normalizeExternalIds && canonicalProfileId !== foreignSelf)
 		normalizeCanonicalProfileExternalIds(
 			db,
 			canonicalProfileId,
@@ -1595,12 +1766,18 @@ export function reconcileCanonicalXProfileIdentity({
 		);
 	}
 
+	const incomingKey = profileHandleKey(incomingHandle);
 	const collisions = db
 		.prepare(
 			`select id, handle, raw_json from profiles
-			 where lower(handle) = lower(?) and id <> ? order by id`,
+			 where ${HANDLE_COLLISION_WHERE_SQL} order by id`,
 		)
-		.all(incomingHandle, canonicalProfileId) as Array<{
+		.all(
+			incomingKey,
+			incomingKey,
+			incomingHandle,
+			canonicalProfileId,
+		) as Array<{
 		id: string;
 		handle: string;
 		raw_json: string;
@@ -1621,8 +1798,20 @@ export function reconcileCanonicalXProfileIdentity({
 			continue;
 		}
 		recordProfileSnapshot(db, collision.id, "handle_collision");
+		const staleHandle = allocateReservedProfileHandle(
+			db,
+			collision.id,
+			"stale",
+			unavailableHandleKeys
+				? {
+						has: (handle: string) =>
+							unavailableHandleKeys.has(handle, collision.id),
+					}
+				: undefined,
+		);
+		unavailableHandleKeys?.add?.(staleHandle);
 		db.prepare("update profiles set handle = ? where id = ?").run(
-			allocateReservedProfileHandle(db, collision.id, "stale"),
+			staleHandle,
 			collision.id,
 		);
 		affectedSubjects.add(collision.id);

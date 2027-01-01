@@ -14,6 +14,7 @@ import {
 import { syncIdentitySearchIndexForProfileIds } from "./identity-search-index";
 import { syncProfileBioEntitiesForProfileId } from "./profile-bio-entities";
 import { recordProfileSnapshot } from "./profile-history";
+import { HANDLE_COLLISION_WHERE_SQL } from "./profile-identity";
 import type { Database } from "./sqlite";
 
 const home = useTestHome();
@@ -281,7 +282,8 @@ it("keeps a blocked claim from replacing the name and bio on replay", async () =
 		db
 			.prepare("select followers_count from profiles where id='profile_user_5'")
 			.get(),
-	).toEqual({ followers_count: 10 });
+		// Unrelated profiles keep ordinary merge behavior instead of full-state overwrite.
+	).toEqual({ followers_count: 100 });
 });
 
 it("settles a swap before writing either profile and prefers a real handle over an undated placeholder", async () => {
@@ -870,5 +872,745 @@ it.each([
 		expect(
 			db.prepare("select handle from profiles where id='profile_user_3'").get(),
 		).toEqual({ handle: "current" });
+	},
+);
+
+it("preserves populated fields on unrelated profiles during a handoff retry", async () => {
+	const { db, repoPath } = await handoff((remote) => {
+		insertTestProfile(remote, {
+			id: "profile_user_5",
+			handle: "bystander",
+			displayName: "Bystander Newer",
+			bio: "Updated bio",
+			avatarUrl: null,
+			rawJson: JSON.stringify({ id: "5", username: "bystander" }),
+		});
+		recordProfileSnapshot(remote, "profile_user_5", "test", newer);
+	});
+	insertTestProfile(db, {
+		id: "profile_user_5",
+		handle: "bystander",
+		displayName: "Bystander Older",
+		bio: "Older bio",
+		avatarUrl: "https://example.invalid/avatar-5.png",
+		rawJson: JSON.stringify({ id: "5", username: "bystander" }),
+	});
+	recordProfileSnapshot(db, "profile_user_5", "test", older);
+	const first = await importBackup({ db, repoPath });
+	expect(
+		db
+			.prepare(
+				"select handle, display_name, avatar_url from profiles where id='profile_user_5'",
+			)
+			.get(),
+	).toEqual({
+		handle: "bystander",
+		display_name: "Bystander Newer",
+		avatar_url: "https://example.invalid/avatar-5.png",
+	});
+	expect((await importBackup({ db, repoPath })).fingerprint).toEqual(
+		first.fingerprint,
+	);
+});
+
+it("keeps replay protection for a recovered backup across an unrelated import", async () => {
+	const h = home();
+	const repoPath = h.makeTempDir();
+	profile(h.db, 1, "alternative");
+	profile(h.db, 2, "taken", newer);
+	profile(h.db, 3, "claimed", newer);
+	await exportBackup({ db: h.db, repoPath });
+
+	const unrelatedDb = h.switchHome().db;
+	const unrelatedRepo = h.makeTempDir();
+	profile(unrelatedDb, 99, "disjoint", newer);
+	await exportBackup({ db: unrelatedDb, repoPath: unrelatedRepo });
+
+	const db = h.switchHome().db;
+	profile(db, 1, "taken", older);
+	profile(db, 3, "current", older);
+	profile(db, 4, "claimed", "2026-12-01T00:00:00.000Z");
+	insertTestTweet(db, { id: "local-only", authorProfileId: "profile_user_1" });
+	syncIdentitySearchIndexForProfileIds(db, ["profile_user_1"]);
+
+	await importBackup({ db, repoPath });
+	const snapshot = () =>
+		db
+			.prepare(
+				"select handle, display_name, bio from profiles where id='profile_user_3'",
+			)
+			.get();
+	const dates = () =>
+		db
+			.prepare(
+				"select observed_at from profile_snapshots where profile_id='profile_user_3' order by observed_at",
+			)
+			.all();
+	const savedState = snapshot();
+	const savedDates = dates();
+
+	await importBackup({ db, repoPath: unrelatedRepo });
+	await importBackup({ db, repoPath });
+	expect(snapshot()).toEqual(savedState);
+	expect(dates()).toEqual(savedDates);
+	expect(
+		db.prepare("select handle from profiles where id='profile_user_4'").get(),
+	).toEqual({ handle: "claimed" });
+});
+
+it("routes an independent legacy handle collision through alias reconciliation", async () => {
+	const { db, repoPath } = await handoff((remote) => {
+		insertTestProfile(remote, {
+			id: "legacy_user_3",
+			handle: "held",
+			displayName: "Legacy 3",
+			rawJson: JSON.stringify({ id: "3", username: "held" }),
+		});
+		recordProfileSnapshot(remote, "legacy_user_3", "test", newer);
+	});
+	profile(db, 4, "held", "2026-12-01T00:00:00.000Z");
+	const first = await importBackup({ db, repoPath });
+	expect(
+		db.prepare("select handle from profiles where id='profile_user_1'").get(),
+	).toEqual({ handle: "alternative" });
+	expect(
+		db.prepare("select handle from profiles where id='profile_user_2'").get(),
+	).toEqual({ handle: "taken" });
+	expect(
+		db.prepare("select handle from profiles where id='profile_user_4'").get(),
+	).toEqual({ handle: "held" });
+	expect(
+		(
+			db
+				.prepare("select handle from profiles where id='profile_user_3'")
+				.get() as { handle: string }
+		).handle,
+	).toMatch(/^birdclaw_stale_/);
+	expect((await importBackup({ db, repoPath })).fingerprint).toEqual(
+		first.fingerprint,
+	);
+});
+
+it("preserves populated fields when an unrelated profile renames during a handoff retry", async () => {
+	const { db, repoPath } = await handoff((remote) => {
+		insertTestProfile(remote, {
+			id: "profile_user_5",
+			handle: "renamed",
+			displayName: "Bystander Newer",
+			bio: "Updated bio",
+			avatarUrl: null,
+			rawJson: JSON.stringify({ id: "5", username: "renamed" }),
+		});
+		remote.exec(
+			"update profiles set followers_count=10 where id='profile_user_5'",
+		);
+		recordProfileSnapshot(remote, "profile_user_5", "test", newer);
+	});
+	insertTestProfile(db, {
+		id: "profile_user_5",
+		handle: "bystander",
+		displayName: "Bystander Older",
+		bio: "Older bio",
+		avatarUrl: "https://example.invalid/avatar-5.png",
+		rawJson: JSON.stringify({ id: "5", username: "bystander" }),
+	});
+	db.exec("update profiles set followers_count=100 where id='profile_user_5'");
+	recordProfileSnapshot(db, "profile_user_5", "test", older);
+	const first = await importBackup({ db, repoPath });
+	expect(
+		db
+			.prepare(
+				"select handle, display_name, avatar_url, followers_count from profiles where id='profile_user_5'",
+			)
+			.get(),
+	).toEqual({
+		handle: "renamed",
+		display_name: "Bystander Newer",
+		avatar_url: "https://example.invalid/avatar-5.png",
+		followers_count: 100,
+	});
+	expect((await importBackup({ db, repoPath })).fingerprint).toEqual(
+		first.fingerprint,
+	);
+});
+
+it("replays an unproven colliding alias and survives A -> B -> A when B renames it", async () => {
+	const h = home();
+	const repoPath = h.makeTempDir();
+	profile(h.db, 1, "alternative");
+	profile(h.db, 2, "taken", newer);
+	insertTestProfile(h.db, {
+		id: "legacy_x",
+		handle: "held",
+		displayName: "Legacy X",
+		rawJson: "{}",
+	});
+	await exportBackup({ db: h.db, repoPath });
+
+	// Backup B is built in its own isolated home so it never aliases destination `db`.
+	const dbB = h.switchHome().db;
+	const repoB = h.makeTempDir();
+	insertTestProfile(dbB, {
+		id: "legacy_x",
+		handle: "renamed_legacy",
+		displayName: "Legacy X B",
+		rawJson: "{}",
+	});
+	await exportBackup({ db: dbB, repoPath: repoB });
+
+	const db = h.switchHome().db;
+	profile(db, 1, "taken", older);
+	profile(db, 4, "held", "2026-12-01T00:00:00.000Z");
+	insertTestTweet(db, { id: "local-only", authorProfileId: "profile_user_1" });
+	syncIdentitySearchIndexForProfileIds(db, ["profile_user_1"]);
+
+	const first = await importBackup({ db, repoPath });
+	const assigned = (
+		db.prepare("select handle from profiles where id='legacy_x'").get() as {
+			handle: string;
+		}
+	).handle;
+	expect(assigned).toMatch(/^birdclaw_stale_/);
+	expect(
+		db.prepare("select handle from profiles where id='profile_user_4'").get(),
+	).toEqual({ handle: "held" });
+	expect((await importBackup({ db, repoPath })).fingerprint).toEqual(
+		first.fingerprint,
+	);
+
+	await importBackup({ db, repoPath: repoB });
+	await importBackup({ db, repoPath });
+	expect(
+		db.prepare("select handle from profiles where id='legacy_x'").get(),
+	).toEqual({ handle: "renamed_legacy" });
+});
+
+it("rolls back when a newer proven alias would displace a numeric profile already in matched", async () => {
+	const { db, repoPath } = await handoff((remote) => {
+		profile(remote, 4, "different", "2026-02-01T00:00:00.000Z");
+		insertTestProfile(remote, {
+			id: "legacy_user_3",
+			handle: "held",
+			displayName: "Legacy 3",
+			rawJson: JSON.stringify({ id: "3", username: "held" }),
+		});
+		recordProfileSnapshot(remote, "legacy_user_3", "test", newer);
+	});
+	profile(db, 4, "held", older);
+	await expectRollback(db, repoPath);
+	expect(
+		db.prepare("select handle from profiles where id='profile_user_4'").get(),
+	).toEqual({ handle: "held" });
+});
+
+it("keeps using idx_profiles_handle_lower for normalized handle collision lookups", () => {
+	const { db } = home();
+	const plan = db
+		.prepare(
+			`explain query plan select id, handle, raw_json from profiles where ${HANDLE_COLLISION_WHERE_SQL} order by id`,
+		)
+		.all("held", "held", "held", "profile_user_1") as Array<{ detail: string }>;
+	expect(
+		plan.some((row) => row.detail.includes("idx_profiles_handle_lower")),
+	).toBe(true);
+});
+
+it("does not fold a conflicting local legacy alias for an uncontested profile during retry", async () => {
+	const { db, repoPath } = await handoff((remote) => {
+		profile(remote, 3, "other", newer);
+	});
+	profile(db, 3, "old_other", older);
+	insertTestProfile(db, {
+		id: "legacy_3",
+		handle: "alias_3",
+		rawJson: JSON.stringify({ id: "3", username: "alias_3" }),
+	});
+	db.exec(
+		"insert into accounts(id,name,handle,external_user_id,transport,is_default,created_at) values('local','Local','me','999','bird',1,'2026-01-01');" +
+			"insert into dm_conversations values('dm1','local','legacy_3','DM','accepted','2026-01-01',0,0);" +
+			"insert into dm_messages values('m1','dm1','legacy_3','hi','2026-01-01','inbound',0,0);" +
+			"insert into follow_edges values('local','following','legacy_3','99','test',1,'2025','2025',null,'2025');",
+	);
+	const first = await importBackup({ db, repoPath });
+	expect(
+		db.prepare("select sender_profile_id from dm_messages where id='m1'").get(),
+	).toEqual({ sender_profile_id: "legacy_3" });
+	expect(
+		db
+			.prepare(
+				"select external_user_id from follow_edges where profile_id='legacy_3'",
+			)
+			.get(),
+	).toEqual({ external_user_id: "99" });
+	expect((await importBackup({ db, repoPath })).fingerprint).toEqual(
+		first.fingerprint,
+	);
+});
+
+it.each([" held ", "\u00a0held\u00a0"])(
+	"keeps matching identical padded handle %j during retry",
+	async (padded) => {
+		const { db, repoPath } = await handoff((remote) => {
+			insertTestProfile(remote, {
+				id: "legacy_user_3",
+				handle: padded,
+				displayName: "Legacy 3",
+				rawJson: JSON.stringify({ id: "3", username: padded }),
+			});
+			recordProfileSnapshot(remote, "legacy_user_3", "test", newer);
+		});
+		profile(db, 4, padded, "2026-12-01T00:00:00.000Z");
+		const first = await importBackup({ db, repoPath });
+		expect(
+			db.prepare("select handle from profiles where id='profile_user_4'").get(),
+		).toEqual({ handle: padded });
+		expect(
+			(
+				db
+					.prepare("select handle from profiles where id='profile_user_3'")
+					.get() as { handle: string }
+			).handle,
+		).toMatch(/^birdclaw_stale_/);
+		expect((await importBackup({ db, repoPath })).fingerprint).toEqual(
+			first.fingerprint,
+		);
+	},
+);
+
+it("blocks a proven legacy alias from colliding with a padded local handle", async () => {
+	const { db, repoPath } = await handoff((remote) => {
+		insertTestProfile(remote, {
+			id: "legacy_user_3",
+			handle: "held",
+			displayName: "Legacy 3",
+			rawJson: JSON.stringify({ id: "3", username: "held" }),
+		});
+		recordProfileSnapshot(remote, "legacy_user_3", "test", newer);
+	});
+	profile(db, 4, "\u00a0held\u00a0", "2026-12-01T00:00:00.000Z");
+	await expectRollback(db, repoPath);
+	expect(
+		db.prepare("select handle from profiles where id='profile_user_4'").get(),
+	).toEqual({ handle: "\u00a0held\u00a0" });
+});
+
+it.each(["@held", " @HELD "])(
+	"normalizes legacy alias %s against local held via profileHandleKey",
+	async (aliasHandle) => {
+		const { db, repoPath } = await handoff((remote) => {
+			insertTestProfile(remote, {
+				id: "legacy_user_3",
+				handle: aliasHandle,
+				displayName: "Legacy 3",
+				rawJson: JSON.stringify({ id: "3", username: aliasHandle }),
+			});
+			recordProfileSnapshot(remote, "legacy_user_3", "test", newer);
+		});
+		profile(db, 4, "held", "2026-12-01T00:00:00.000Z");
+		const first = await importBackup({ db, repoPath });
+		expect(
+			db.prepare("select handle from profiles where id='profile_user_4'").get(),
+		).toEqual({ handle: "held" });
+		expect(
+			(
+				db
+					.prepare("select handle from profiles where id='profile_user_3'")
+					.get() as { handle: string }
+			).handle,
+		).toMatch(/^birdclaw_stale_/);
+		expect((await importBackup({ db, repoPath })).fingerprint).toEqual(
+			first.fingerprint,
+		);
+	},
+);
+
+it.each([
+	{ label: "follower drop", incomingFollowers: 5, incomingBio: "Bio" },
+	{ label: "empty bio", incomingFollowers: 100, incomingBio: "" },
+])(
+	"keeps a conflicting local legacy alias intact on replay after $label",
+	async ({ incomingFollowers, incomingBio }) => {
+		const { db, repoPath } = await handoff((remote) => {
+			profile(remote, 3, "other");
+			remote
+				.prepare(
+					"update profiles set followers_count=?, bio=? where id='profile_user_3'",
+				)
+				.run(incomingFollowers, incomingBio);
+			recordProfileSnapshot(remote, "profile_user_3", "test", newer);
+		});
+		profile(db, 3, "old_other");
+		db.exec(
+			"update profiles set followers_count=100, bio='Local bio' where id='profile_user_3'",
+		);
+		recordProfileSnapshot(db, "profile_user_3", "test", older);
+		insertTestProfile(db, {
+			id: "legacy_3",
+			handle: "alias_3",
+			rawJson: JSON.stringify({ id: "3", username: "alias_3" }),
+		});
+		db.exec(
+			"insert into accounts(id,name,handle,external_user_id,transport,is_default,created_at) values('local','Local','me','999','bird',1,'2026-01-01');" +
+				"insert into dm_conversations values('dm1','local','legacy_3','DM','accepted','2026-01-01',0,0);" +
+				"insert into dm_messages values('m1','dm1','legacy_3','hi','2026-01-01','inbound',0,0);" +
+				"insert into follow_edges values('local','following','legacy_3','99','test',1,'2025','2025',null,'2025');",
+		);
+		const first = await importBackup({ db, repoPath });
+		const replay = await importBackup({ db, repoPath });
+		expect(
+			db
+				.prepare("select sender_profile_id from dm_messages where id='m1'")
+				.get(),
+		).toEqual({ sender_profile_id: "legacy_3" });
+		expect(
+			db
+				.prepare(
+					"select profile_id, external_user_id from follow_edges where profile_id='legacy_3'",
+				)
+				.get(),
+		).toEqual({ profile_id: "legacy_3", external_user_id: "99" });
+		expect(replay.fingerprint).toEqual(first.fingerprint);
+	},
+);
+
+it("preserves local follow external_user_id on uncontested numeric profiles through retry and replay", async () => {
+	const { db, repoPath } = await handoff((remote) => {
+		profile(remote, 3, "other");
+		remote.exec(
+			"update profiles set followers_count=5 where id='profile_user_3'",
+		);
+		recordProfileSnapshot(remote, "profile_user_3", "test", newer);
+	});
+	profile(db, 3, "old_other");
+	db.exec("update profiles set followers_count=100 where id='profile_user_3'");
+	recordProfileSnapshot(db, "profile_user_3", "test", older);
+	db.exec(
+		"insert into accounts(id,name,handle,external_user_id,transport,is_default,created_at) values('local','Local','me','999','bird',1,'2026-01-01');" +
+			"insert into follow_edges values('local','following','profile_user_3','99','test',1,'2025','2025',null,'2025');",
+	);
+	const first = await importBackup({ db, repoPath });
+	const replay = await importBackup({ db, repoPath });
+	expect(
+		db
+			.prepare(
+				"select external_user_id from follow_edges where profile_id='profile_user_3'",
+			)
+			.get(),
+	).toEqual({ external_user_id: "99" });
+	expect(replay.fingerprint).toEqual(first.fingerprint);
+});
+
+it.each([
+	{ local: "\u212aelvin", incoming: " kelvin " },
+	{ local: "H\u00c9LD", incoming: "h\u00e9ld" },
+])(
+	"blocks a proven legacy alias from colliding with Unicode case variant $local vs $incoming",
+	async ({ local, incoming }) => {
+		const { db, repoPath } = await handoff((remote) => {
+			insertTestProfile(remote, {
+				id: "legacy_user_3",
+				handle: incoming,
+				displayName: "Legacy 3",
+				rawJson: JSON.stringify({ id: "3", username: incoming }),
+			});
+			recordProfileSnapshot(remote, "legacy_user_3", "test", newer);
+		});
+		profile(db, 4, local, "2026-12-01T00:00:00.000Z");
+		await expectRollback(db, repoPath);
+		expect(
+			db.prepare("select handle from profiles where id='profile_user_4'").get(),
+		).toEqual({ handle: local });
+	},
+);
+
+it.each([
+	{ local: "\u212aelvin", incoming: "kelvin" },
+	{ local: " held ", incoming: "held" },
+	{ local: "H\u00c9LD", incoming: "h\u00e9ld" },
+])(
+	"keeps a blocked self alias reserved on replay for $local vs $incoming",
+	async ({ local, incoming }) => {
+		const { db, repoPath } = await handoff((remote) => {
+			insertTestAccount(remote, {
+				id: "primary",
+				handle: "@kelvin",
+				externalUserId: "33",
+				isDefault: 1,
+			});
+			insertTestProfile(remote, {
+				id: "profile_me",
+				handle: incoming,
+				rawJson: JSON.stringify({ id: "33" }),
+			});
+			recordProfileSnapshot(remote, "profile_me", "test", newer);
+		});
+		insertTestAccount(db, {
+			id: "primary",
+			handle: "@kelvin",
+			externalUserId: "33",
+			isDefault: 1,
+		});
+		profile(db, 4, local, "2026-12-01T00:00:00.000Z");
+		const first = await importBackup({ db, repoPath });
+		const before = db
+			.prepare("select id, handle from profiles order by id")
+			.all();
+		const replay = await importBackup({ db, repoPath });
+		expect(
+			db.prepare("select id, handle from profiles order by id").all(),
+		).toEqual(before);
+		expect(replay.fingerprint).toEqual(first.fingerprint);
+	},
+);
+
+it.each(["profile_user_3", "legacy_x", "profile_me"])(
+	"recovers missing %s on replay without duplicating normalized local handle",
+	async (id) => {
+		const { db, repoPath } = await handoff((remote) => {
+			insertTestAccount(remote, {
+				id: "primary",
+				handle: "@kelvin",
+				externalUserId: "33",
+				isDefault: 1,
+			});
+			insertTestProfile(remote, {
+				id,
+				handle: "kelvin",
+				rawJson: id === "profile_user_3" ? JSON.stringify({ id: "3" }) : "{}",
+			});
+		});
+		insertTestAccount(db, {
+			id: "primary",
+			handle: "@kelvin",
+			externalUserId: "33",
+			isDefault: 1,
+		});
+		profile(db, 4, "\u212aelvin", "2026-12-01T00:00:00.000Z");
+		await importBackup({ db, repoPath });
+		const before = db
+			.prepare("select id, handle from profiles order by id")
+			.all();
+		if (id !== "profile_me")
+			db.prepare("delete from profiles where id=?").run(id);
+		await importBackup({ db, repoPath });
+		expect(
+			db.prepare("select id, handle from profiles order by id").all(),
+		).toEqual(before);
+	},
+);
+
+it.each([
+	{ alias: "held", replacement: " held " },
+	{ alias: "kelvin", replacement: "\u212aelvin" },
+	{ alias: "h\u00e9ld", replacement: "H\u00c9LD" },
+])(
+	"blocks proven alias replay when B gives another user $replacement for $alias",
+	async ({ alias, replacement }) => {
+		const h = home();
+		const repoA = h.makeTempDir();
+		profile(h.db, 1, "alternative");
+		profile(h.db, 2, "taken", newer);
+		insertTestProfile(h.db, {
+			id: "friend",
+			handle: alias,
+			rawJson: JSON.stringify({ id: "3", username: alias }),
+		});
+		recordProfileSnapshot(h.db, "friend", "test", newer);
+		await exportBackup({ db: h.db, repoPath: repoA });
+
+		const repoB = h.makeTempDir();
+		const bDb = h.switchHome().db;
+		profile(bDb, 4, replacement, "2026-12-01T00:00:00.000Z");
+		await exportBackup({ db: bDb, repoPath: repoB });
+
+		const db = h.switchHome().db;
+		profile(db, 1, "taken", older);
+		insertTestTweet(db, {
+			id: "local-only",
+			authorProfileId: "profile_user_1",
+		});
+		syncIdentitySearchIndexForProfileIds(db, ["profile_user_1"]);
+
+		await importBackup({ db, repoPath: repoA });
+		await importBackup({ db, repoPath: repoB });
+		// Simulate B having displaced profile_user_3 so replay attempts to reclaim alias.
+		db.prepare(
+			"update profiles set handle='birdclaw_stale_03353c3f6bc8' where id='profile_user_3'",
+		).run();
+		await expectRollback(db, repoA);
+		expect(
+			db.prepare("select handle from profiles where id='profile_user_3'").get(),
+		).toEqual({ handle: "birdclaw_stale_03353c3f6bc8" });
+		expect(
+			db.prepare("select handle from profiles where id='profile_user_4'").get(),
+		).toEqual({ handle: replacement });
+	},
+);
+
+it.each([" held ", "\u212aelvin"])(
+	"succeeds on replay when canonical profile is preserved alongside %j",
+	async (padded) => {
+		const { db, repoPath } = await handoff((remote) => {
+			insertTestProfile(remote, {
+				id: "friend",
+				handle: padded === " held " ? "held" : "kelvin",
+				rawJson: JSON.stringify({
+					id: "3",
+					username: padded === " held " ? "held" : "kelvin",
+				}),
+			});
+			recordProfileSnapshot(remote, "friend", "test", newer);
+		});
+		const alias = padded === " held " ? "held" : "kelvin";
+		await importBackup({ db, repoPath });
+		profile(db, 4, padded, "2026-12-01T00:00:00.000Z");
+		db.prepare(
+			"update profiles set handle=?, display_name='Newer 3' where id='profile_user_3'",
+		).run(alias);
+		recordProfileSnapshot(
+			db,
+			"profile_user_3",
+			"test",
+			"2026-12-02T00:00:00.000Z",
+		);
+		const before = getBackupDatabaseFingerprint(db);
+		const replay = await importBackup({ db, repoPath });
+		expect(replay.fingerprint).toEqual(before);
+	},
+);
+
+it("avoids normalized collision with a padded local stale handle during alias merge", async () => {
+	const { db, repoPath } = await handoff((remote) => {
+		insertTestProfile(remote, {
+			id: "friend",
+			handle: "held",
+			rawJson: JSON.stringify({ id: "3", username: "held" }),
+		});
+		recordProfileSnapshot(remote, "friend", "test", newer);
+	});
+	profile(db, 4, "held", older);
+	profile(db, 5, " birdclaw_stale_dcbdbd6729ca ", "2026-12-01T00:00:00.000Z");
+	const first = await importBackup({ db, repoPath });
+	expect(
+		db.prepare("select handle from profiles where id='profile_user_4'").get(),
+	).toEqual({ handle: "birdclaw_stale_dcbdbd6729ca_1" });
+	const rows = db.prepare("select handle from profiles").all() as Array<{
+		handle: string;
+	}>;
+	expect(
+		new Set(rows.map((r) => r.handle.trim().replace(/^@+/, "").toLowerCase()))
+			.size,
+	).toBe(rows.length);
+	expect((await importBackup({ db, repoPath })).fingerprint).toEqual(
+		first.fingerprint,
+	);
+});
+
+it.each(["stale", "stub"] as const)(
+	"avoids normalized collision with padded local %s handle during ordinary merge",
+	async (kind) => {
+		const h = home();
+		const repoPath = h.makeTempDir();
+		const base =
+			kind === "stale"
+				? "birdclaw_stale_dcbdbd6729ca"
+				: "birdclaw_stub_03353c3f6bc8";
+		profile(h.db, 3, "held", kind === "stale" ? newer : older);
+		profile(h.db, 6, base, newer);
+		await exportBackup({ db: h.db, repoPath });
+		const db = h.switchHome().db;
+		profile(db, 4, "held", kind === "stale" ? older : newer);
+		profile(db, 5, ` ${base}_1 `, older);
+		await importBackup({ db, repoPath });
+		const rows = db.prepare("select handle from profiles").all() as Array<{
+			handle: string;
+		}>;
+		expect(
+			new Set(rows.map((r) => r.handle.trim().replace(/^@+/, "").toLowerCase()))
+				.size,
+		).toBe(rows.length);
+		const targetId = kind === "stale" ? "profile_user_4" : "profile_user_3";
+		expect(
+			db.prepare("select handle from profiles where id=?").get(targetId),
+		).toEqual({ handle: `${base}_2` });
+	},
+);
+
+it("keeps identity_search_index aligned when a displaced profile reuses its own incoming stale handle", async () => {
+	const h = home();
+	const repoPath = h.makeTempDir();
+	profile(h.db, 1, "h2", "2026-06-01T00:00:00.000Z");
+	profile(h.db, 4, "birdclaw_stale_dcbdbd6729ca", "2026-05-01T00:00:00.000Z");
+	await exportBackup({ db: h.db, repoPath });
+	const db = h.switchHome().db;
+	profile(db, 4, "h2", "2026-04-01T00:00:00.000Z");
+	await importBackup({ db, repoPath });
+	expect(
+		db.prepare("select handle from profiles where id='profile_user_4'").get(),
+	).toEqual({ handle: "birdclaw_stale_dcbdbd6729ca" });
+	expect(
+		db
+			.prepare(
+				"select value from identity_search_index where profile_id='profile_user_4' and kind='profile_handle'",
+			)
+			.get(),
+	).toEqual({ value: "birdclaw_stale_dcbdbd6729ca" });
+});
+
+it("avoids reassigning a merging alias its own stale handle", async () => {
+	const h = home();
+	const repoPath = h.makeTempDir();
+	insertTestProfile(h.db, {
+		id: "alias5",
+		handle: "birdclaw_stale_03c931ea60ea",
+		rawJson: JSON.stringify({
+			id: "5",
+			username: "birdclaw_stale_03c931ea60ea",
+		}),
+	});
+	recordProfileSnapshot(h.db, "alias5", "test", "2026-03-01T00:00:00.000Z");
+	await exportBackup({ db: h.db, repoPath });
+	const db = h.switchHome().db;
+	profile(db, 5, "birdclaw_stub_0193200c33de");
+	await importBackup({ db, repoPath });
+	expect(
+		db.prepare("select handle from profiles where id='profile_user_5'").get(),
+	).toEqual({ handle: "birdclaw_stale_03c931ea60ea" });
+});
+
+it.each([" birdclaw_stub_03353c3f6bc8 ", "@birdclaw_stub_03353c3f6bc8"])(
+	"avoids normalized collision with local reserved handle %j on replay",
+	async (occupied) => {
+		const { db, repoPath } = await handoff((remote) => {
+			insertTestAccount(remote, {
+				id: "primary",
+				handle: "@kelvin",
+				externalUserId: "33",
+				isDefault: 1,
+			});
+			insertTestProfile(remote, {
+				id: "profile_user_3",
+				handle: "kelvin",
+				rawJson: JSON.stringify({ id: "3" }),
+			});
+		});
+		insertTestAccount(db, {
+			id: "primary",
+			handle: "@kelvin",
+			externalUserId: "33",
+			isDefault: 1,
+		});
+		profile(db, 4, "\u212aelvin", "2026-12-01T00:00:00.000Z");
+		await importBackup({ db, repoPath });
+		db.prepare("delete from profiles where id='profile_user_3'").run();
+		profile(db, 5, occupied, "2026-12-01T00:00:00.000Z");
+		await importBackup({ db, repoPath });
+		const rows = db.prepare("select handle from profiles").all() as Array<{
+			handle: string;
+		}>;
+		expect(
+			new Set(rows.map((r) => r.handle.trim().replace(/^@+/, "").toLowerCase()))
+				.size,
+		).toBe(rows.length);
 	},
 );
