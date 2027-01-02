@@ -2,6 +2,11 @@ import type { Database } from "./sqlite";
 import type { BackupImportMode, BackupManifest } from "./backup";
 import { type BackupSource, rememberBackupOwner } from "./backup-identity";
 import { inputRows } from "./backup-input";
+import { readSyncCache, writeSyncCache, deleteSyncCache } from "./sync-cache";
+import {
+	guardHandoffReferences,
+	type BackupHandoff,
+} from "./backup-handle-handoffs";
 import {
 	BACKUP_TABLE_CODECS,
 	adaptLegacyTweetState,
@@ -107,6 +112,10 @@ function reconcileRevisions(db: Database, scratch: Database) {
 	}
 }
 
+// A snapshot already present locally cannot prove a previous retry. Keep
+// one local receipt, independent of sync's applied-file and push state.
+const handoffKey = "backup:handle-handoff:v1";
+
 export function mergeBackupRows(
 	db: Database,
 	scratch: Database,
@@ -115,16 +124,69 @@ export function mergeBackupRows(
 	repoPath: string,
 	source: BackupSource,
 ) {
+	if (mode !== "merge" || manifest.schemaVersion !== 8)
+		return applyBackupRows(db, scratch, manifest, mode, repoPath, source);
+
+	const generation = JSON.stringify([manifest.backupHash, manifest.selfUserId]);
+	const stored = readSyncCache<unknown>(handoffKey, db)?.value;
+	const previous = Array.isArray(stored)
+		? stored.filter((item): item is string => typeof item === "string")
+		: typeof stored === "string"
+			? [stored]
+			: [];
+	const hasReceipt = previous.includes(generation);
+	const replay = hasReceipt
+		? {
+				scratch,
+				retry: false,
+				error: new Error(
+					"Cannot safely reconcile profile or account evidence on backup replay. Nothing was changed.",
+				),
+			}
+		: undefined;
+	// A receipt never skips any table or authorizes an ownership change.
+	const apply = (handoff?: BackupHandoff) =>
+		applyBackupRows(db, scratch, manifest, mode, repoPath, source, handoff);
+
+	// Keep the writer lock and the original staged input. Both databases
+	// must roll back, including the scratch tables built while merging.
+	try {
+		db.transaction(scratch.transaction(() => apply(replay)))();
+	} catch (error) {
+		if (
+			!(error instanceof Error) ||
+			!("errcode" in error) ||
+			error.errcode !== 2067 || // SQLITE_CONSTRAINT_UNIQUE
+			error.message !== "UNIQUE constraint failed: profiles.handle"
+		)
+			throw error;
+		apply({ scratch, retry: true, error });
+		if (!hasReceipt) writeSyncCache(handoffKey, [...previous, generation], db);
+		return;
+	}
+}
+
+function applyBackupRows(
+	db: Database,
+	scratch: Database,
+	manifest: BackupManifest,
+	mode: BackupImportMode,
+	repoPath: string,
+	source: BackupSource,
+	handoff?: BackupHandoff,
+) {
 	const version = manifest.schemaVersion;
 	const repository = getImportRepository(db);
 	if (mode === "replace") {
 		repository.clearBackupImport();
+		deleteSyncCache(handoffKey, db);
 		rememberBackupOwner(db, manifest);
 	}
 	const translation =
 		mode === "merge" ? source.prepare(db, manifest, repoPath) : undefined;
 	const read = (table: string) =>
 		inputRows(scratch, table, translation?.translate);
+	const verifyReferences = handoff && guardHandoffReferences(db, read, handoff);
 	if (version < 2) migrateLegacyTweets(scratch);
 	scratch.exec(`
 		create table revisions(root text, id text, rank integer, seen text);
@@ -148,6 +210,7 @@ export function mergeBackupRows(
 				db,
 				scratch,
 				foreignSelf: translation?.foreignSelf,
+				handoff,
 				profileRows: () => read("profiles"),
 				profileSnapshotRows: read("profile_snapshots"),
 				selectedAccount: db.prepare("select 1 from accounts limit 1").get()
@@ -202,8 +265,10 @@ export function mergeBackupRows(
 		finalizeBackupProfileRows({
 			db,
 			legacyProfileMergePlans: plans,
+			handoff,
 			foreignSelf: translation?.foreignSelf,
 		});
+	verifyReferences?.();
 	reconcileRevisions(db, scratch);
 	reconcileTweetTombstones(db);
 }
