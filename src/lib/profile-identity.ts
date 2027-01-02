@@ -834,6 +834,11 @@ export function reconcileBackupProfileRows({
 		const currentLastSeenAt = current
 			? liveProfileStateLastSeenAt(db, profileId, current, handoff)
 			: null;
+		// This generation was already applied. A different import may have
+		// combined newer fields with older counts, leaving no exact snapshot
+		// for the live row. Only restore missing profiles on a receipt replay.
+		if (handoff && !handoff.retry && current)
+			return preserveCurrentProfileState(incoming, current);
 		// A reserved handle can still carry a dated, authoritative profile state.
 		const currentIsPlaceholder = Boolean(
 			current &&
@@ -854,7 +859,6 @@ export function reconcileBackupProfileRows({
 		// handle, even if the snapshot upsert retained a different date format.
 		if (handoff && !handoff.retry) {
 			if (scratch.prepare("select 1 from blocked where id=?").get(profileId)) {
-				if (current) return preserveCurrentProfileState(incoming, current);
 				const handle = allocateReservedProfileHandle(
 					db,
 					profileId,
@@ -870,22 +874,6 @@ export function reconcileBackupProfileRows({
 				);
 				return incoming;
 			}
-			if (current) {
-				const normalized: PortableProfileRow = {
-					...backupProfileDefaults(incoming),
-					raw_json: repairRawIdentity(
-						String(incoming.raw_json),
-						externalUserId,
-						incomingHandle,
-					),
-				};
-				if (
-					PROFILE_MUTABLE_COLUMNS.every(
-						(column) => current[column] === normalized[column],
-					)
-				)
-					return preserveCurrentProfileState(incoming, current);
-			}
 		}
 
 		const reconciliation = reconcileCanonicalXProfileIdentity({
@@ -895,7 +883,7 @@ export function reconcileBackupProfileRows({
 			// aliases or overwrite stored external IDs on uncontested numeric profiles.
 			discoverLegacyProfiles: !handoff && profileId !== foreignSelf,
 			normalizeExternalIds: !handoff,
-			preserveBioDates: Boolean(handoff),
+			preserveObservationDates: Boolean(handoff),
 			externalUserId,
 			canonicalProfileId: profileId,
 			incomingHandle,
@@ -1007,7 +995,8 @@ export function finalizeBackupProfileRows({
 			current &&
 			(!isReservedBackupMergeHandle(current.handle, externalUserId) ||
 				currentLastSeenAt) &&
-			(!plan.incomingLastSeenAt ||
+			((handoff && !handoff.retry) ||
+				!plan.incomingLastSeenAt ||
 				(currentLastSeenAt && plan.incomingLastSeenAt <= currentLastSeenAt)),
 		);
 		const incomingHandle =
@@ -1042,7 +1031,7 @@ export function finalizeBackupProfileRows({
 			discoverLegacyProfiles: false,
 			foreignSelf,
 			skipCanonicalSnapshot: true,
-			preserveBioDates: Boolean(handoff),
+			preserveObservationDates: Boolean(handoff),
 			unavailableHandleKeys,
 			canReassignHandleCollision: (collision) =>
 				canReassignBackupProfileHandle(
@@ -1658,7 +1647,7 @@ export function reconcileCanonicalXProfileIdentity({
 	foreignSelf,
 	discoverLegacyProfiles = true,
 	normalizeExternalIds = true,
-	preserveBioDates = false,
+	preserveObservationDates = false,
 	skipCanonicalSnapshot = false,
 	preserveCanonicalMutableStateForLegacyProfileIds = new Set<string>(),
 	skipIdentityMergeSnapshotForLegacyProfileIds = new Set<string>(),
@@ -1673,7 +1662,7 @@ export function reconcileCanonicalXProfileIdentity({
 	foreignSelf?: string;
 	discoverLegacyProfiles?: boolean;
 	normalizeExternalIds?: boolean;
-	preserveBioDates?: boolean;
+	preserveObservationDates?: boolean;
 	skipCanonicalSnapshot?: boolean;
 	preserveCanonicalMutableStateForLegacyProfileIds?: ReadonlySet<string>;
 	skipIdentityMergeSnapshotForLegacyProfileIds?: ReadonlySet<string>;
@@ -1797,7 +1786,20 @@ export function reconcileCanonicalXProfileIdentity({
 			blockedHandleProfileIds.push(collision.id);
 			continue;
 		}
-		recordProfileSnapshot(db, collision.id, "handle_collision");
+		if (!preserveObservationDates) {
+			recordProfileSnapshot(db, collision.id, "handle_collision");
+		} else {
+			// A backup is not a fresh observation. Keep a dated state untouched;
+			// archive an undated state at the epoch, as the numeric matcher does.
+			const holder = currentProfileRow(db, collision.id);
+			if (holder && !liveProfileStateLastSeenAt(db, collision.id, holder))
+				recordProfileSnapshot(
+					db,
+					collision.id,
+					"handle_collision",
+					new Date(0).toISOString(),
+				);
+		}
 		const staleHandle = allocateReservedProfileHandle(
 			db,
 			collision.id,
@@ -1830,7 +1832,7 @@ export function reconcileCanonicalXProfileIdentity({
 		// Rekeying also imported the alias's bio entities. Recompute their
 		// active flags without dating an unchanged bio again on replay.
 		syncProfileBioEntitiesForProfileId(db, profileId, {
-			preserveLastSeen: preserveBioDates,
+			preserveLastSeen: preserveObservationDates,
 		});
 	}
 	syncIdentitySearchIndexForProfileIds(db, [...affectedSubjects]);

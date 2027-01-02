@@ -913,6 +913,75 @@ it("preserves populated fields on unrelated profiles during a handoff retry", as
 	);
 });
 
+it.each(["numeric", "proven alias"])(
+	"does not roll back a newer %s bio when the merged profile matches neither snapshot",
+	async (source) => {
+		const h = home();
+		const a = h.makeTempDir();
+		profile(h.db, 1, "alternative");
+		profile(h.db, 2, "taken", source === "numeric" ? undefined : newer);
+
+		const originalId = source === "numeric" ? "profile_user_2" : "friend";
+		const canonicalId =
+			source === "numeric" ? "profile_user_2" : "profile_user_3";
+		if (source !== "numeric")
+			insertTestProfile(h.db, {
+				id: originalId,
+				handle: "friend",
+				rawJson: '{"id":"3","username":"friend"}',
+			});
+		h.db
+			.prepare(
+				"update profiles set bio='August', followers_count=100 where id=?",
+			)
+			.run(originalId);
+		recordProfileSnapshot(h.db, originalId, "test", newer);
+		insertTestTweet(h.db, {
+			id: "restore-me",
+			authorProfileId: "profile_user_2",
+		});
+		await exportBackup({ db: h.db, repoPath: a });
+
+		const b = h.makeTempDir();
+		const other = h.switchHome().db;
+		profile(
+			other,
+			source === "numeric" ? 2 : 3,
+			source === "numeric" ? "taken" : "friend",
+		);
+		other
+			.prepare(
+				"update profiles set bio='December', followers_count=10 where id=?",
+			)
+			.run(canonicalId);
+		recordProfileSnapshot(
+			other,
+			canonicalId,
+			"test",
+			"2026-12-01T00:00:00.000Z",
+		);
+		await exportBackup({ db: other, repoPath: b });
+
+		const db = h.switchHome().db;
+		profile(db, 1, "taken", older);
+		await importBackup({ db, repoPath: a });
+		await importBackup({ db, repoPath: b });
+		const state = () =>
+			db
+				.prepare("select bio, followers_count from profiles where id=?")
+				.get(canonicalId);
+		expect(state()).toEqual({ bio: "December", followers_count: 100 });
+		db.exec("delete from tweets where id='restore-me'");
+		await importBackup({ db, repoPath: a });
+		expect(state()).toEqual({ bio: "December", followers_count: 100 });
+		expect(
+			db
+				.prepare("select author_profile_id from tweets where id='restore-me'")
+				.get(),
+		).toEqual({ author_profile_id: "profile_user_2" });
+	},
+);
+
 it("keeps replay protection for a recovered backup across an unrelated import", async () => {
 	const h = home();
 	const repoPath = h.makeTempDir();
@@ -1479,32 +1548,42 @@ it.each([" held ", "\u212aelvin"])(
 	},
 );
 
-it("avoids normalized collision with a padded local stale handle during alias merge", async () => {
-	const { db, repoPath } = await handoff((remote) => {
-		insertTestProfile(remote, {
-			id: "friend",
-			handle: "held",
-			rawJson: JSON.stringify({ id: "3", username: "held" }),
+it.each([older, undefined])(
+	"retains the displaced alias holder’s observation date (%s) and avoids a padded stale handle",
+	async (seen) => {
+		const { db, repoPath } = await handoff((remote) => {
+			insertTestProfile(remote, {
+				id: "friend",
+				handle: "held",
+				rawJson: JSON.stringify({ id: "3", username: "held" }),
+			});
+			recordProfileSnapshot(remote, "friend", "test", newer);
 		});
-		recordProfileSnapshot(remote, "friend", "test", newer);
-	});
-	profile(db, 4, "held", older);
-	profile(db, 5, " birdclaw_stale_dcbdbd6729ca ", "2026-12-01T00:00:00.000Z");
-	const first = await importBackup({ db, repoPath });
-	expect(
-		db.prepare("select handle from profiles where id='profile_user_4'").get(),
-	).toEqual({ handle: "birdclaw_stale_dcbdbd6729ca_1" });
-	const rows = db.prepare("select handle from profiles").all() as Array<{
-		handle: string;
-	}>;
-	expect(
-		new Set(rows.map((r) => r.handle.trim().replace(/^@+/, "").toLowerCase()))
-			.size,
-	).toBe(rows.length);
-	expect((await importBackup({ db, repoPath })).fingerprint).toEqual(
-		first.fingerprint,
-	);
-});
+		profile(db, 4, "held", seen);
+		profile(db, 5, " birdclaw_stale_dcbdbd6729ca ", "2026-12-01T00:00:00.000Z");
+		const first = await importBackup({ db, repoPath });
+		expect(
+			db.prepare("select handle from profiles where id='profile_user_4'").get(),
+		).toEqual({ handle: "birdclaw_stale_dcbdbd6729ca_1" });
+		expect(
+			db
+				.prepare(
+					"select last_seen_at from profile_snapshots where profile_id='profile_user_4' and handle='held'",
+				)
+				.all(),
+		).toEqual([{ last_seen_at: seen ?? new Date(0).toISOString() }]);
+		const rows = db.prepare("select handle from profiles").all() as Array<{
+			handle: string;
+		}>;
+		expect(
+			new Set(rows.map((r) => r.handle.trim().replace(/^@+/, "").toLowerCase()))
+				.size,
+		).toBe(rows.length);
+		expect((await importBackup({ db, repoPath })).fingerprint).toEqual(
+			first.fingerprint,
+		);
+	},
+);
 
 it.each(["stale", "stub"] as const)(
 	"avoids normalized collision with padded local %s handle during ordinary merge",
